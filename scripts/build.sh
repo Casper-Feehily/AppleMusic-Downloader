@@ -129,82 +129,9 @@ if [[ -n "$FFMPEG_DEST" ]]; then
   "$FFPROBE_DEST" -version
 fi
 
-echo ">>> Downloading N_m3u8DL-RE for $PLATFORM..."
 BINARY_FLAGS=()
 if [[ -n "$FFMPEG_DEST" ]]; then
   BINARY_FLAGS+=("bin/${FFMPEG_DEST##*/}" "bin/${FFPROBE_DEST##*/}")
-fi
-
-# Temporarily disable set -e so a failed download doesn't kill the build.
-# The binary will be auto-downloaded at runtime via dependency_manager.py.
-set +e
-set +o pipefail
-
-case "$PLATFORM" in
-  windows)
-    DEST="$BIN_DIR/N_m3u8DL-RE.exe"
-    if [[ ! -f "$DEST" ]]; then
-      curl -#fL "https://pub-e4955324bbd043d79465a5231bec51f6.r2.dev/N_m3u8DL-RE.exe" -o "$DEST" 2>&1
-    fi
-    if [[ -f "$DEST" ]]; then
-      BINARY_FLAGS+=("bin/N_m3u8DL-RE.exe")
-    fi
-    ;;
-  macos)
-    DEST="$BIN_DIR/N_m3u8DL-RE-$MAC_ARCH"
-    if [[ ! -f "$DEST" ]]; then
-      N_M3U8_TMP=$(mktemp -d)
-      if [[ -d "$N_M3U8_TMP" ]]; then
-        GHLATEST=$(curl -fsSL https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest)
-        GHURL=$(echo "$GHLATEST" | grep browser_download_url | grep -F "macos-$MAC_ARCH.tar.gz" | head -1 | cut -d'"' -f4)
-        if [[ -n "$GHURL" ]] && curl -#fL "$GHURL" -o "$N_M3U8_TMP/download.tar.gz"; then
-          if tar xzf "$N_M3U8_TMP/download.tar.gz" -C "$N_M3U8_TMP"; then
-            N_M3U8_BINARY=$(find "$N_M3U8_TMP" -type f -name N_m3u8DL-RE -print -quit)
-            if [[ -n "$N_M3U8_BINARY" ]]; then
-              mv "$N_M3U8_BINARY" "$DEST"
-            fi
-          fi
-        fi
-        rm -rf "$N_M3U8_TMP"
-      fi
-    fi
-    if [[ -f "$DEST" ]] && cp "$DEST" "$BIN_DIR/N_m3u8DL-RE"; then
-      chmod +x "$BIN_DIR/N_m3u8DL-RE"
-      BINARY_FLAGS+=("bin/N_m3u8DL-RE")
-    fi
-    ;;
-  linux)
-    DEST="$BIN_DIR/N_m3u8DL-RE"
-    if [[ ! -f "$DEST" ]]; then
-      GHLATEST=$(curl -sL https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest)
-      GHURL=$(echo "$GHLATEST" | grep browser_download_url | grep 'linux-x64.tar.gz' | head -1 | cut -d'"' -f4)
-      if [[ -n "$GHURL" ]]; then
-        curl -#fL "$GHURL" -o "/tmp/N_m3u8DL-RE.tar.gz" 2>&1
-      fi
-      if [[ -f "/tmp/N_m3u8DL-RE.tar.gz" ]]; then
-        tar xzf "/tmp/N_m3u8DL-RE.tar.gz" -C "$BIN_DIR" 2>/dev/null
-        rm -f "/tmp/N_m3u8DL-RE.tar.gz"
-        # GitHub tar is N_m3u8DL-RE/N_m3u8DL-RE (subdir) — move file up
-        if [[ -f "$BIN_DIR/N_m3u8DL-RE/N_m3u8DL-RE" ]]; then
-          mv "$BIN_DIR/N_m3u8DL-RE/N_m3u8DL-RE" "$DEST"
-          rmdir "$BIN_DIR/N_m3u8DL-RE" 2>/dev/null || true
-        fi
-      fi
-    fi
-    if [[ -f "$DEST" ]]; then
-      chmod +x "$DEST"
-      BINARY_FLAGS+=("bin/N_m3u8DL-RE")
-    fi
-    ;;
-esac
-
-set -o pipefail
-set -e
-
-if [[ " ${BINARY_FLAGS[*]} " == *" bin/N_m3u8DL-RE"* ]]; then
-  echo ">>> N_m3u8DL-RE bundled: $(ls -lh "$BIN_DIR"/N_m3u8DL-RE* 2>/dev/null | awk '{print $5, $NF}')"
-else
-  echo ">>> N_m3u8DL-RE skipped (will be auto-downloaded at runtime)"
 fi
 
 # ── Step 3: Install Python deps + PyInstaller ──────────────────
@@ -235,14 +162,11 @@ PYI_ARGS=(
   --add-data "third_party/ffmpeg${SEP}third_party/ffmpeg"
   --collect-all gamdl
   --collect-binaries gamdl
-  --collect-all yt_dlp
   --collect-all pywebview
   --hidden-import amdl.dependency_manager
   --hidden-import amdl.wrapper_setup
-  --hidden-import gamdl._ammuxer
+  --hidden-import gamdl._native
   --hidden-import gamdl.api.apple_music
-  --hidden-import gamdl.downloader.amdecrypt
-  --hidden-import gamdl.downloader.song
   --clean
   --noconfirm
 )

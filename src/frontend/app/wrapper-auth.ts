@@ -1,16 +1,14 @@
 export async function readWrapperAuthError(
-  response: Response, fallback: string, codeLabel: string, networkHint: string,
+  response: Response, fallback: string, guidance: { challengeExpired: string; workerBusy: string },
 ): Promise<string> {
   try {
     const body: unknown = await response.json();
     if (!body || typeof body !== "object" || !("detail" in body)) return fallback;
     const detail = body.detail;
-    if (!detail || typeof detail !== "object" || !("error_code" in detail)) return fallback;
-    const code = detail.error_code;
-    if (typeof code !== "number" || !Number.isInteger(code) || code < 0 || code > 65535) return fallback;
-    const message = `${fallback} (${codeLabel}: ${code})`;
-    return code === 8 && "hint" in detail && detail.hint === "check_apple_network"
-      ? `${message}. ${networkHint}` : message;
+    if (!detail || typeof detail !== "object" || !("reason" in detail)) return fallback;
+    if (detail.reason === "challenge_expired") return guidance.challengeExpired;
+    if (detail.reason === "worker_busy") return guidance.workerBusy;
+    return fallback;
   } catch {
     return fallback;
   }

@@ -1,4 +1,4 @@
-"""Auto-download & manage platform-specific binaries (ffmpeg, N_m3u8DL-RE, MP4Box).
+"""Auto-download and manage platform-specific FFmpeg binaries.
 
 Binaries are stored in <app_root>/bin/ and auto-downloaded when missing.
 Download URLs point to well-known static builds — no build tools needed.
@@ -89,14 +89,6 @@ def _init_env_path() -> None:
 
 
 # ── helpers ──────────────────────────────────────────────────
-def _arch() -> str:
-    m = platform.machine().lower()
-    if m in ("aarch64", "arm64"):
-        return "arm64"
-    if m in ("amd64", "x86_64"):
-        return "x64"
-    return m
-
 
 def _os() -> str:
     s = platform.system().lower()
@@ -142,11 +134,6 @@ class DependencyDef:
         self.download_urls = download_urls
         self.archive_type = archive_type
         self.extract_filter = extract_filter
-
-
-# ── Cloudflare R2 CDN mirror ─────────────────────────────────
-# User-hosted binaries on R2 — faster than GitHub worldwide.
-_R2_BASE = "https://pub-e4955324bbd043d79465a5231bec51f6.r2.dev"
 
 
 # ── PyInstaller / frozen detection ──────────────────────────
@@ -197,64 +184,11 @@ def _ffmpeg_filter(path: str) -> bool:
     return name == _exe("ffmpeg") or name == _exe("ffprobe")
 
 
-_NM3U8DLRE_VERSION = "v0.6.0-beta"
-_NM3U8DLRE_BUILD = "20260629"
-_NM3U8DLRE_RELEASE = (
-    f"https://github.com/nilaoda/N_m3u8DL-RE/releases/download/{_NM3U8DLRE_VERSION}"
-)
-
-
-def _nm3u8dlre_urls() -> list[str]:
-    """Return [primary, fallback] URLs for N_m3u8DL-RE."""
-    os_ = _os()
-    arch = _arch()
-    urls: list[str] = []
-
-    # 1) R2 direct download (Windows .exe only — macOS/Linux not hosted)
-    if os_ == "windows":
-        urls.append(f"{_R2_BASE}/N_m3u8DL-RE.exe")
-
-    # 2) GitHub fallback (all platforms)
-    ext = ".tar.gz" if os_ != "windows" else ".zip"
-    release_os = {"macos": "osx", "windows": "win"}.get(os_, os_)
-    urls.append(
-        f"{_NM3U8DLRE_RELEASE}/N_m3u8DL-RE_{_NM3U8DLRE_VERSION}_"
-        f"{release_os}-{arch}_{_NM3U8DLRE_BUILD}{ext}"
-    )
-
-    return urls
-
-
-def _nm3u8dlre_filter(path: str) -> bool:
-    return Path(path).name == _exe("N_m3u8DL-RE")
-
-
-_MP4BOX_RELEASE = "https://github.com/gpac/gpac/releases/latest/download"
-
-
-def _mp4box_url() -> str:
-    os_ = _os()
-    arch = _arch()
-    if os_ == "macos":
-        return f"{_MP4BOX_RELEASE}/gpac_{arch}-macos.dmg"
-    if os_ == "windows":
-        return f"{_MP4BOX_RELEASE}/gpac_{arch}-win64.zip"
-    # Linux — gpac is almost always available via system package, but provide fallback
-    return f"{_MP4BOX_RELEASE}/gpac_{arch}-linux.tar.gz"
-
-
-def _mp4box_filter(path: str) -> bool:
-    """Extract MP4Box binary from gpac archive."""
-    name = Path(path).name
-    return name == _exe("MP4Box")
-
-
 # ── known deps ───────────────────────────────────────────────
 
 def _get_defs() -> list[DependencyDef]:
     """Return list of dependency definitions, best-effort per platform."""
     os_ = _os()
-    is_win = os_ == "windows"
     return [
         DependencyDef(
             name="ffmpeg",
@@ -263,15 +197,6 @@ def _get_defs() -> list[DependencyDef]:
             archive_type="zip" if os_ != "linux" else "tarxz",
             extract_filter=_ffmpeg_filter,
         ),
-        DependencyDef(
-            name="N_m3u8DL-RE",
-            exe_name=_exe("N_m3u8DL-RE"),
-            # R2 direct .exe (Windows) or archive (others), then GitHub fallback
-            download_urls=_nm3u8dlre_urls(),
-            archive_type="" if is_win else "targz",  # raw .exe on Windows
-            extract_filter=_nm3u8dlre_filter,
-        ),
-        # MP4Box is optional — skipped on macOS (DMG impractical).
     ]
 
 
@@ -279,8 +204,6 @@ def _get_defs() -> list[DependencyDef]:
 
 _WINGET_PACKAGES: dict[str, str] = {
     "ffmpeg": "Gyan.FFmpeg",
-    "MP4Box": "GPAC.GPAC",
-    # N_m3u8DL-RE is NOT on winget — keep GitHub download
 }
 
 
@@ -443,7 +366,6 @@ def _download_and_extract(dep: DependencyDef) -> _DownloadReport:
             elif dep.archive_type == "dmg":
                 return _DownloadReport(False, error=f"DMG extraction not supported: {url}")
             else:
-                # raw binary (e.g. N_m3u8DL-RE.exe from R2)
                 dest.write_bytes(data)
                 _make_executable(dest)
 
@@ -530,8 +452,6 @@ def _get_custom_binary_path(name: str) -> str | None:
     """Read a configured executable from settings.json."""
     key = {
         "ffmpeg": "ffmpeg_path",
-        "MP4Box": "mp4box_path",
-        "N_m3u8DL-RE": "nm3u8dlre_path",
     }.get(name)
     if key is None:
         return None
@@ -572,36 +492,19 @@ def ensure_dependencies_async() -> None:
 def _ensure_dependencies_sync() -> None:
     """Synchronous dependency check & download."""
     _ensure_bin_dir()
-    defs = {dep.name: dep for dep in _get_defs()}
-    system = _os()
-    use_winget = system == "windows" and _winget_available()
-
-    for name in ("ffmpeg", "MP4Box", "N_m3u8DL-RE"):
+    use_winget = _os() == "windows" and _winget_available()
+    for dep in _get_defs():
+        name = dep.name
         if find_binary(name):
             _progress.update(name, "ok", 100)
             logger.info("%s found and ready", name)
             continue
-
-        dep = defs.get(name)
-        if system == "macos" and name == "MP4Box":
-            _progress.update(name, "skipped", 0, "Use 'brew install gpac' or configure path in Settings")
-            continue
-
-        if system == "macos" and name == "N_m3u8DL-RE" and _arch() not in ("arm64", "x64"):
-            _progress.update(name, "skipped", 0, "No prebuilt binary for this platform")
-            continue
-
-        if dep and not dep.download_urls:
+        if not dep.download_urls:
             _progress.update(name, "error", 0, "Bundled binary is missing")
             logger.warning("No safe runtime download is configured for %s", name)
             continue
-
-        if use_winget and name in _WINGET_PACKAGES and _try_winget_install(name):
+        if use_winget and _try_winget_install(name):
             continue
-
-        if dep:
-            result = _download_and_extract(dep)
-            if not result.ok:
-                logger.warning("Auto-download failed for %s: %s", name, result.error)
-        else:
-            _progress.update(name, "skipped", 0, "No auto-download available for this platform")
+        result = _download_and_extract(dep)
+        if not result.ok:
+            logger.warning("Auto-download failed for %s: %s", name, result.error)

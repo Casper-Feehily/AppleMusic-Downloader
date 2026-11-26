@@ -104,91 +104,35 @@ pip install -e ".[desktop]"
 
 ALAC is a lossless source codec served by Apple Music; it is not created by converting AAC to FLAC. It requires a local [wrapper-v2](https://github.com/glomatico/wrapper-v2); Cookies mode downloads AAC only.
 
-You need an active Apple Music subscription, Docker, FFmpeg, and a local wrapper-v2. In the desktop app, select **Wrapper v2** and **ALAC Lossless**. Wrapper HTTP and decrypt addresses are restricted to `localhost`, `127.0.0.1`, or `::1`.
+You need an active Apple Music subscription, Docker, FFmpeg, and a local wrapper-v2. In the desktop app, select **Wrapper v2** and **ALAC Lossless**. The Wrapper HTTP address is restricted to `localhost`, `127.0.0.1`, or `::1`.
 
 ### Get the Correct Apple Music APK
 
 wrapper-v2 upstream currently validates **Apple Music for Android 3.6.0-beta, build 1109**. Obtain this `.apk` or `.apkm` legally yourself; neither this project nor wrapper-v2 provides, links to, or distributes APKs or Apple native libraries.
 
-The APK architecture must match the wrapper build target: use `x86_64` for Intel / AMD 64-bit computers, and `arm64-v8a` for Apple Silicon, Linux ARM, or Windows on ARM. Follow the [wrapper-v2 setup guide](https://github.com/glomatico/wrapper-v2#one-time-setup).
+The APK architecture must match the wrapper build target: use `x86_64` for Intel / AMD 64-bit computers, and `arm64-v8a` for Apple Silicon, Linux ARM, or Windows on ARM. Follow the [wrapper-v2 setup guide](https://github.com/glomatico/wrapper-v2/tree/1.0.0#getting-started).
 
 ### Deploy a Local wrapper-v2
 
-The Apple Silicon macOS desktop app can do this from **Settings → Local Wrapper Setup**. Install Docker Desktop first and place a compatible APKM in `~/Downloads`. The app extracts and verifies Apple libraries locally and never uploads or retains the original APKM. The first Windows release still uses the manual steps below.
+This source version uses **Wrapper v2 1.0.0** at `http://127.0.0.1:8080` by default. On Apple Silicon macOS, start Docker Desktop and select the compatible APK or APKM in **Settings → Local Wrapper Setup**.
 
-Clone wrapper-v2, then run only the command set matching your architecture.
+On Windows, enable Docker Desktop WSL Integration and run these commands from Bash in WSL2. On macOS and Linux, run them in your terminal.
 
 ```bash
-git clone https://github.com/glomatico/wrapper-v2.git
+git clone --branch 1.0.0 --depth 1 https://github.com/glomatico/wrapper-v2.git
 cd wrapper-v2
-git checkout 100e0a864e883e03a3ac450a780dd9563fff5271
-curl --fail --location --retry 3 --output amdl-wrapper-patches.py \
-  https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced/releases/download/v2.4.19/wrapper_patches.py &&
-python3 amdl-wrapper-patches.py .
+bash tools/build-docker.sh /path/to/apple-music.apkm
+docker compose up -d
+curl --noproxy '*' -fsS http://127.0.0.1:8080/info
 ```
 
-One-click setup in v2.4.17 automatically applies these same fixes: retries and failure checks for the Rust installer download, and reference-based reading of native build1109 error codes. For manual deployment, run the patch script above successfully before building; unrecognized sources are rejected. Updating the client does not automatically replace existing Wrappers. For existing installations, apply the patch and rebuild in the original wrapper-v2 checkout, preserving its `data/` session directory. The ABI fix improves error diagnostics and does not guarantee successful authentication or fix network failures. Real ALAC downloads and ARM native-library execution have not been verified for this release.
+The build script defaults to your host architecture. Append `--arch arm64-v8a` to build explicitly for ARM64. WSL2 can access your Windows APK or APKM via `/mnt/c/Users/...`.
 
-#### Apple Silicon / Linux ARM / Windows on ARM
-
-```bash
-bash tools/extract-libs.sh --bundle /absolute/path/apple-music.apkm --arch arm64-v8a &&
-bash tools/stage-system.sh --arch arm64-v8a &&
-TARGET_ARCH=arm64-v8a RUNTIME_PLATFORM=linux/arm64 docker compose up --build -d
-```
-
-#### Intel / AMD 64-bit (including typical Windows PCs)
-
-```bash
-bash tools/extract-libs.sh --bundle /absolute/path/apple-music.apkm --arch x86_64 &&
-bash tools/stage-system.sh --arch x86_64 &&
-docker compose up --build -d
-```
-
-On any platform, check the local service:
-
-```bash
-curl http://127.0.0.1/health
-```
-
-ALAC requires `runtime.playback_ready` to be `true`. For a manual Wrapper installation whose `/health` shows `mode: "rust-supervisor"`, check this field in `/me`. Keep the full `/me` response private because it may contain login tokens. If the build, architecture, or APK version does not match, follow the [wrapper-v2 local-build guide](https://github.com/glomatico/wrapper-v2#local-build).
-
-#### Windows: run the scripts in WSL2
-
-`tools/*.sh` are Bash scripts and should not be run directly in PowerShell. Install Docker Desktop and enable **WSL Integration**, then install Ubuntu from Windows PowerShell:
-
-```powershell
-wsl --install -d Ubuntu
-```
-
-After restarting, open Ubuntu. Keep the APK/APKM in a Windows folder and reference it in WSL using `/mnt/c/...`. For a typical Intel/AMD Windows computer:
-
-```bash
-cd ~/wrapper-v2 &&
-bash tools/extract-libs.sh \
-  --bundle "/mnt/c/Users/your-name/Downloads/apple-music.apkm" --arch x86_64 &&
-bash tools/stage-system.sh --arch x86_64 &&
-docker compose up --build -d
-```
-
-In the Windows AppleMusic Downloader desktop app, use `http://127.0.0.1`, decrypt host `127.0.0.1`, and port `10020`; Docker Desktop exposes the wrapper port to Windows. Windows CLI users use the same wrapper address and port, as long as the wrapper-v2 service in WSL2 is exposed to Windows.
-
-##### Windows troubleshooting for Wrapper 502 and startup logs
-
-Run these checks from **Windows PowerShell**, using the same HTTP port as the desktop app.
-
-```powershell
-curl.exe --noproxy "*" -i "http://127.0.0.1/health?deep=1"
-curl.exe --noproxy "*" -sS -o NUL -w "%{http_code} %{content_type}\n" "http://127.0.0.1/me"
-```
-
-- If `/health` returns HTML, redirects, or fails to connect, run `docker compose ps` in the wrapper-v2 directory in WSL and check the container and the published HTTP port. If `worker_ipc.reachable` is `false`, check the worker with `docker compose logs --tail=100 wrapper`.
-- A single `undefined symbol: ...SVFootHillSessionCtrl...` can come from probing alternate symbol signatures. If the log says `FPS decrypt symbols unavailable`, match the APK/APKM architecture to the Docker build target and confirm that extraction and staging both pass SHA-256 verification. Build 1109 still requires verification. Avoid `--ignore-hash`.
-- If the log says `cached-session restore found Apple session files but token harvest failed`, run `WRAPPER_RESTORE_SESSION=0 docker compose up -d --force-recreate` in WSL to skip automatic restoration while keeping local session files, then sign in through the desktop app. If token harvesting fails after a manual sign-in, capture the redacted log from that attempt.
+For an existing manual installation, preserve its session directory and device identity. Follow upstream's migration steps to reuse `WRAPPER_DATA_DIR` and `WRAPPER_DEVICE_INFO`. If you cannot connect, run `docker compose ps` and `docker compose logs --tail=100 wrapper` to check the container and its port. [Wrapper v2 1.0.0 deployment guide](https://github.com/glomatico/wrapper-v2/tree/1.0.0#getting-started)
 
 ### Sign In and Download
 
-1. Start the desktop app. In **Account Settings**, select **Wrapper v2** and use `http://127.0.0.1`, decrypt host `127.0.0.1`, and port `10020`.
+1. Start the desktop app. In **Account Settings**, select **Wrapper v2** and use `http://127.0.0.1:8080`.
 2. Check status, then sign in with your Apple ID and complete 2FA on the same page.
 3. On the download page, choose **ALAC Lossless** as the source quality and submit an Apple Music link.
 
@@ -205,10 +149,8 @@ ffprobe -v error -select_streams a:0 \
 The CLI can use wrapper too:
 
 ```bash
-amdl --use-wrapper \
-  --wrapper-url http://127.0.0.1 \
-  --wrapper-decrypt-host 127.0.0.1 \
-  --wrapper-decrypt-port 10020 \
+amdl rip --auth-mode wrapper \
+  --wrapper-url http://127.0.0.1:8080 \
   --song-codec-priority alac,aac \
   "https://music.apple.com/..."
 ```
@@ -216,6 +158,8 @@ amdl --use-wrapper \
 ---
 
 ## CLI Usage
+
+The CLI uses Gamdl 4 download options and YAML configuration. Common AMDL switches such as `-c`, `-o`, and `--output-layout` are still available. Migrate existing Gamdl INI settings to YAML using the upstream guide. [Gamdl 4 migration notes](https://github.com/glomatico/gamdl/blob/v4.1.1/CHANGELOG.md#upgrading-from-3x)
 
 ```bash
 # View help
@@ -324,8 +268,6 @@ To download updates to a playlist, choose your previous download folder under **
 
 ### Optional
 
-- [MP4Box](https://gpac.io/downloads/gpac-nightly-builds/): Alternative remux mode
-- [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE/releases/latest): Alternative download mode
 
 ---
 

@@ -255,10 +255,8 @@ jobs:
         with:
           path: release-artifacts
 
-      - name: Include standalone Wrapper fixes and checksums
+      - name: Generate release checksums
         run: |
-          mkdir -p release-artifacts/wrapper-fixes
-          cp src/amdl/wrapper_patches.py release-artifacts/wrapper-fixes/
           python - <<'PY'
           import hashlib
           from pathlib import Path

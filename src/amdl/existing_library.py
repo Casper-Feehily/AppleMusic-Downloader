@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from unicodedata import normalize
 
-from gamdl.interface.types import AppleMusicMedia
+from gamdl.download import PlaylistTags, PlaylistWriter, Tags
+from gamdl.download.publication import publish_bytes
+from gamdl.media import Media
 from mutagen import MutagenError
 from mutagen.asf import ASF
 from mutagen.flac import FLAC
@@ -72,16 +75,14 @@ class ExistingLibrary:
                 if key:
                     self.by_tags.setdefault(key, {}).setdefault(track_id, path)
 
-    def find(self, media: AppleMusicMedia) -> Path | None:
-        metadata = media.media_metadata or {}
+    def find(self, media: Media, metadata: dict, tags: Tags) -> Path | None:
         if metadata.get("type") not in _SONG_TYPES:
             return None
 
         attrs = metadata.get("attributes", {})
-        tags = media.tags
-        track_id = getattr(tags, "title_id", None) or attrs.get("playParams", {}).get("catalogId")
+        track_id = getattr(tags, "title_id", None) or (attrs.get("playParams") or {}).get("catalogId")
         if not track_id and not media.is_library:
-            track_id = media.media_id
+            track_id = media.id
         if track_id and (path := self.by_id.get(str(track_id))) and path.is_file():
             return path
 
@@ -99,16 +100,26 @@ class ExistingLibrary:
         return None
 
 
-def write_existing_playlist_entry(playlist: Path, track: int, audio: Path) -> None:
-    try:
-        entry = Path(os.path.relpath(audio, playlist.parent)).as_posix()
-    except ValueError:  # Windows paths on different drives
-        entry = audio.as_posix()
-    try:
-        lines = playlist.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        lines = []
-    lines.extend([""] * (track - len(lines)))
-    lines[track - 1] = entry
-    playlist.parent.mkdir(parents=True, exist_ok=True)
-    playlist.write_text("\n".join(lines) + "\n", encoding="utf-8")
+_PLAYLIST_LOCK = threading.Lock()
+
+
+def write_existing_playlist_entry(playlist: Path, tags: PlaylistTags, audio: Path) -> None:
+    with _PLAYLIST_LOCK:
+        # Older AMDL versions wrote a plain list. Add the header to preserve
+        # their saved positions before passing the file to Gamdl's writer.
+        if playlist.is_file():
+            text = playlist.read_text(encoding="utf-8-sig")
+            if not text.startswith("#EXTM3U"):
+                publish_bytes(("#EXTM3U\n" + text).encode("utf-8"), playlist, overwrite="replace")
+        if audio.drive.casefold() != playlist.drive.casefold():
+            # An existing Windows library on another drive needs an absolute
+            # playlist entry. Gamdl's writer computes only relative paths.
+            lines = playlist.read_text(encoding="utf-8-sig").splitlines() if playlist.is_file() else ["#EXTM3U"]
+            positions = [index for index, line in enumerate(lines) if not line.startswith("#")]
+            while len(positions) < tags.track:
+                positions.append(len(lines))
+                lines.append("")
+            lines[positions[tags.track - 1]] = audio.as_posix()
+            publish_bytes(("\n".join(lines) + "\n").encode("utf-8"), playlist, overwrite="replace")
+        else:
+            PlaylistWriter(playlist, tags=tags).add(audio, position=tags.track - 1)

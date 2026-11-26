@@ -103,91 +103,35 @@ pip install -e ".[desktop]"
 
 ALAC 不是“转换成 FLAC”得到的格式，而是 Apple Music 直接提供的无损源。它必须使用本机 [wrapper-v2](https://github.com/glomatico/wrapper-v2)；Cookies 模式只能下载 AAC。
 
-需要准备：有效的 Apple Music 订阅、Docker、FFmpeg，以及一个本机 wrapper-v2。Windows/macOS/Linux 的桌面端都在下载页选择 **Wrapper v2** 和 **ALAC 无损** 即可；wrapper 的 HTTP 地址、解密地址只允许 `localhost`、`127.0.0.1` 或 `::1`。
+需要准备：有效的 Apple Music 订阅、Docker、FFmpeg，以及一个本机 wrapper-v2。Windows/macOS/Linux 的桌面端都在下载页选择 **Wrapper v2** 和 **ALAC 无损** 即可；Wrapper 的 HTTP 地址只允许 `localhost`、`127.0.0.1` 或 `::1`。
 
 ### 准备正确的 Apple Music APK
 
 wrapper-v2 上游当前验证的版本是 **Apple Music for Android 3.6.0-beta，build 1109**。请自行合法取得该版本的 `.apk` 或 `.apkm`；本项目和 wrapper-v2 都不提供、链接或分发 APK 与 Apple 原生库。
 
-APK 内的架构必须和 wrapper 的构建目标一致，不能混用：Intel / AMD 64 位电脑用 `x86_64`，Apple Silicon、Linux ARM 或 Windows on ARM 用 `arm64-v8a`。请以 [wrapper-v2 的安装说明](https://github.com/glomatico/wrapper-v2#one-time-setup) 为准。
+APK 内的架构必须和 wrapper 的构建目标一致，不能混用：Intel / AMD 64 位电脑用 `x86_64`，Apple Silicon、Linux ARM 或 Windows on ARM 用 `arm64-v8a`。请以 [wrapper-v2 的安装说明](https://github.com/glomatico/wrapper-v2/tree/1.0.0#getting-started) 为准。
 
 ### 部署本机 wrapper-v2
 
-Apple Silicon macOS 桌面版可在“设置 → 本机 Wrapper 配置”中一键完成：提前安装 Docker Desktop，并把兼容的 APKM 放入 `~/Downloads`。程序只在本机提取并校验 Apple 库，不上传或保留原始 APKM。Windows 第一版仍按下面的手动流程配置。
+源码版使用 **Wrapper v2 1.0.0**，默认地址为 `http://127.0.0.1:8080`。Apple Silicon macOS 桌面端可在“设置 → 本机 Wrapper 配置”中一键部署。先启动 Docker Desktop，再选择符合要求的 APK 或 APKM。
 
-先克隆 wrapper-v2；下面两套命令只选与设备架构匹配的一套执行。
+Windows 可在开启 Docker Desktop WSL Integration 后，从 WSL2 的 Bash 运行下列命令。macOS 和 Linux 可直接在终端运行。
 
 ```bash
-git clone https://github.com/glomatico/wrapper-v2.git
+git clone --branch 1.0.0 --depth 1 https://github.com/glomatico/wrapper-v2.git
 cd wrapper-v2
-git checkout 100e0a864e883e03a3ac450a780dd9563fff5271
-curl --fail --location --retry 3 --output amdl-wrapper-patches.py \
-  https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced/releases/download/v2.4.19/wrapper_patches.py &&
-python3 amdl-wrapper-patches.py .
+bash tools/build-docker.sh /绝对路径/apple-music.apkm
+docker compose up -d
+curl --noproxy '*' -fsS http://127.0.0.1:8080/info
 ```
 
-v2.4.17 的一键部署会自动应用同一组修复：Rust 安装脚本下载重试及失败检查、build1109 原生错误码引用读取。手动部署须先运行上面的补丁脚本并确认成功，再执行以下构建；不匹配的源码会被拒绝。已有 Wrapper 不会随客户端升级自动替换；请在原有 wrapper-v2 工程目录中应用补丁并重新构建，保留其中的 `data/` 会话目录。此补丁修复错误诊断，不能保证解决账号认证或网络故障；尚无本版本真实 ALAC 下载或 ARM 原生库运行验证。
+构建脚本默认选用主机架构。需要显式构建 ARM64 镜像时，在构建命令末尾加 `--arch arm64-v8a`。WSL2 可通过 `/mnt/c/Users/...` 引用 Windows 中的 APK/APKM。
 
-#### Apple Silicon / Linux ARM / Windows on ARM
-
-```bash
-bash tools/extract-libs.sh --bundle /绝对路径/apple-music.apkm --arch arm64-v8a &&
-bash tools/stage-system.sh --arch arm64-v8a &&
-TARGET_ARCH=arm64-v8a RUNTIME_PLATFORM=linux/arm64 docker compose up --build -d
-```
-
-#### Intel / AMD 64 位（含普通 Windows 电脑）
-
-```bash
-bash tools/extract-libs.sh --bundle /绝对路径/apple-music.apkm --arch x86_64 &&
-bash tools/stage-system.sh --arch x86_64 &&
-docker compose up --build -d
-```
-
-任一平台启动后都检查本机服务：
-
-```bash
-curl http://127.0.0.1/health
-```
-
-ALAC 需要 `runtime.playback_ready` 为 `true`。手动部署的 Wrapper 如果在 `/health` 中显示 `mode: "rust-supervisor"`，请从 `/me` 查看此字段。请勿公开 `/me` 的完整响应，其中可能含有登录令牌。若构建、架构或 APK 版本不匹配，请按 [wrapper-v2 文档](https://github.com/glomatico/wrapper-v2#local-build) 核对。
-
-#### Windows 用户：在 WSL2 中执行上述脚本
-
-`tools/*.sh` 是 Bash 脚本，不应直接在 PowerShell 中运行。请安装 Docker Desktop 并开启 **WSL Integration**，然后在 Windows PowerShell 中安装 Ubuntu：
-
-```powershell
-wsl --install -d Ubuntu
-```
-
-重启并打开 Ubuntu 后，将 APK/APKM 放在 Windows 目录，在 WSL 中以 `/mnt/c/...` 路径引用。例如普通 Intel/AMD Windows：
-
-```bash
-cd ~/wrapper-v2 &&
-bash tools/extract-libs.sh \
-  --bundle "/mnt/c/Users/你的用户名/Downloads/apple-music.apkm" --arch x86_64 &&
-bash tools/stage-system.sh --arch x86_64 &&
-docker compose up --build -d
-```
-
-Windows 桌面版 AppleMusic Downloader 仍填写 `http://127.0.0.1`、解密主机 `127.0.0.1` 和端口 `10020`；Docker Desktop 会将端口提供给 Windows 本机。Windows CLI 用户也使用同样的 wrapper 地址和端口，前提是 WSL2 中的 wrapper-v2 已暴露到 Windows 本机。
-
-##### Windows 排查 Wrapper 502 与启动日志
-
-在 **Windows PowerShell** 中检查桌面版实际使用的 HTTP 地址。若 Compose 映射到其他端口，把下面的地址改成相同端口。
-
-```powershell
-curl.exe --noproxy "*" -i "http://127.0.0.1/health?deep=1"
-curl.exe --noproxy "*" -sS -o NUL -w "%{http_code} %{content_type}\n" "http://127.0.0.1/me"
-```
-
-- `/health` 返回 HTML、重定向或连接失败时，在 WSL 的 wrapper-v2 目录执行 `docker compose ps`，核对容器和 Windows 上映射的 HTTP 端口。如果 `worker_ipc.reachable` 为 `false`，执行 `docker compose logs --tail=100 wrapper` 检查 worker。
-- 单条 `undefined symbol: ...SVFootHillSessionCtrl...` 可能来自 Wrapper 尝试不同符号签名。若日志明确出现 `FPS decrypt symbols unavailable`，核对 APK/APKM 内的架构与 Docker 构建目标，确认提取与 staging 的 SHA-256 校验全部通过。build 1109 仍需通过校验，避免使用 `--ignore-hash`。
-- 若日志完整句子是 `cached-session restore found Apple session files but token harvest failed`，可在 WSL 运行 `WRAPPER_RESTORE_SESSION=0 docker compose up -d --force-recreate`，保留本地会话文件并跳过自动恢复，再在桌面版手动登录。若日志显示的是手动登录后提取令牌失败，请保留该次登录的脱敏日志。
+旧版 Wrapper 的会话目录和设备标识应保留。手动升级已有部署时，按上游说明复用原来的 `WRAPPER_DATA_DIR` 和 `WRAPPER_DEVICE_INFO`。如遇连接问题，用 `docker compose ps` 和 `docker compose logs --tail=100 wrapper` 核对容器及端口。 [Wrapper v2 1.0.0 部署说明](https://github.com/glomatico/wrapper-v2/tree/1.0.0#getting-started)
 
 ### 在本项目中登录并下载
 
-1. 启动桌面应用，进入 **Account Settings**，选择 **Wrapper v2**，填写默认地址 `http://127.0.0.1`、解密主机 `127.0.0.1` 和端口 `10020`。
+1. 启动桌面应用，进入 **Account Settings**，选择 **Wrapper v2**，填写默认地址 `http://127.0.0.1:8080`。
 2. 点击状态检测；服务已就绪后，在同一页完成 Apple ID 登录和 2FA。
 3. 回到下载页，将“源音质”选为 **ALAC 无损**，提交 Apple Music 链接。
 
@@ -204,10 +148,8 @@ ffprobe -v error -select_streams a:0 \
 CLI 也可使用 wrapper：
 
 ```bash
-amdl --use-wrapper \
-  --wrapper-url http://127.0.0.1 \
-  --wrapper-decrypt-host 127.0.0.1 \
-  --wrapper-decrypt-port 10020 \
+amdl rip --auth-mode wrapper \
+  --wrapper-url http://127.0.0.1:8080 \
   --song-codec-priority alac,aac \
   "https://music.apple.com/..."
 ```
@@ -216,9 +158,11 @@ amdl --use-wrapper \
 
 ## CLI 命令行使用
 
+CLI 使用 Gamdl 4 的下载选项和 YAML 配置。旧版常用的 `-c`、`-o` 和 `--output-layout` 调用仍可使用。现有 Gamdl INI 配置需按上游说明迁移。 [Gamdl 4 迁移说明](https://github.com/glomatico/gamdl/blob/v4.1.1/CHANGELOG.md#upgrading-from-3x)
+
 ```bash
 # 查看帮助
-amdl --help
+amdl rip --help
 
 # 下载单曲（Cookies 模式下载 AAC）
 amdl -c /path/to/cookies.txt "https://music.apple.com/cn/album/left-and-right/1630451412?i=1630451413"
@@ -313,8 +257,6 @@ python -m amdl
 
 ### 可选
 
-- [MP4Box](https://gpac.io/downloads/gpac-nightly-builds/)：替代混流模式
-- [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE/releases/latest)：替代下载模式
 
 ---
 

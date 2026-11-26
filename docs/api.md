@@ -61,14 +61,13 @@ Compare the installed version with the latest GitHub Release of the enhanced edi
 
 ### GET /api/dependencies
 
-Check external dependencies (ffmpeg, N_m3u8DL-RE).
+Check FFmpeg availability.
 
 **Query params:**
 
 | Param | Type | Default | Description |
 |---|---|---|---|
 | `ffmpeg_path` | string | `""` | Custom ffmpeg path |
-| `nm3u8dlre_path` | string | `""` | Custom N_m3u8DL-RE path |
 
 **Response:**
 ```json
@@ -80,12 +79,6 @@ Check external dependencies (ffmpeg, N_m3u8DL-RE).
       "found": true,
       "path": "/opt/homebrew/bin/ffmpeg",
       "version": "ffmpeg version 7.0 ..."
-    },
-    {
-      "name": "N_m3u8DL-RE",
-      "found": false,
-      "path": null,
-      "version": null
     }
   ]
 }
@@ -117,18 +110,14 @@ Submit a download task.
   "urls": ["https://music.apple.com/us/album/xxx"],
   "cookies_path": "/path/to/cookies.txt",
   "use_wrapper": false,
-  "wrapper_url": "http://127.0.0.1",
-  "wrapper_decrypt_host": "127.0.0.1",
-  "wrapper_decrypt_port": 10020,
+  "wrapper_url": "http://127.0.0.1:8080",
 
   "output_path": "./Apple Music",
   "output_layout": "artist_album",
   "existing_library_path": null,
   "temp_path": "./temp",
   "ffmpeg_path": "ffmpeg",
-  "nm3u8dlre_path": "N_m3u8DL-RE",
 
-  "download_mode": "ytdlp",
   "codec_song": "aac-web",
   "codec_music_video": "h264",
   "quality_post": "best",
@@ -148,7 +137,7 @@ Submit a download task.
 }
 ```
 
-**Required fields:** `urls`. `cookies_path` is required only when `use_wrapper=false` (the API-compatible default). ALAC requires `use_wrapper=true`. Wrapper HTTP and decrypt hosts must be local loopback addresses.
+**Required fields:** `urls`. `cookies_path` is required only when `use_wrapper=false` (the API-compatible default). ALAC requires `use_wrapper=true`. The Wrapper HTTP address must use local loopback. Wrapper v2 1.0.0 is required.
 
 **Optional fields with defaults shown above.** Omit or pass `null` for defaults.
 
@@ -162,7 +151,6 @@ Set `existing_library_path` to an existing directory on the server to skip songs
 
 | Field | Options |
 |---|---|
-| `download_mode` | `ytdlp`, `nm3u8dlre` |
 | `codec_song` | See `/api/info` |
 | `codec_music_video` | See `/api/info` |
 | `cover_format` | `jpg`, `png`, `raw` |
@@ -186,10 +174,10 @@ These endpoints proxy only a local wrapper and never return developer or music-u
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/wrapper/status?wrapper_url=http://127.0.0.1` | Reachability, API compatibility, login state, and playback readiness |
+| `GET` | `/api/wrapper/status?wrapper_url=http://127.0.0.1:8080` | Reachability, API compatibility, login state, and playback readiness |
 | `POST` | `/api/wrapper/login` | One-time Apple ID/password login; `202` means 2FA is required |
 | `POST` | `/api/wrapper/login/2fa` | Submit the six-digit 2FA code |
-| `DELETE` | `/api/wrapper/login?wrapper_url=http://127.0.0.1` | Log out or switch accounts |
+| `DELETE` | `/api/wrapper/login?wrapper_url=http://127.0.0.1:8080` | Log out or switch accounts |
 
 Credentials must not be sent to `/api/settings`; that endpoint rejects credential-like keys.
 

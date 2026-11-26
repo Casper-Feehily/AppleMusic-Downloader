@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
-import { DEFAULT_FORM, getWrapperStatus } from "../service";
+import { DEFAULT_FORM, getWrapperStatus, isAlacCodec } from "../service";
 import { useI18n } from "../i18n";
 import { readWrapperAuthError } from "../wrapper-auth";
 import type { FormState, DependencyCheckItem, DependencyCheckResponse, WrapperStatus, WrapperSetupStatus } from "../service";
@@ -34,16 +34,23 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
   const [deps, setDeps] = useState<DependencyCheckItem[]>([]);
   const [checking, setChecking] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<Record<string, DepDownloadStatus>>({});
-  const [wrapperStatus, setWrapperStatus] = useState<WrapperStatus | null>(null);
+  const [checkedWrapper, setCheckedWrapper] = useState<{ url: string; status: WrapperStatus } | null>(null);
   const [setupStatus, setSetupStatus] = useState<WrapperSetupStatus | null>(null);
   const [setupBusy, setSetupBusy] = useState(false);
   const [appleId, setAppleId] = useState("");
   const [password, setPassword] = useState("");
   const [twoFactorCode, setTwoFactorCode] = useState("");
-  const [needsTwoFactor, setNeedsTwoFactor] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState("");
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const wrapperCheckRef = useRef<AbortController | null>(null);
+  const wrapperStatus = checkedWrapper?.url === form.wrapper_url ? checkedWrapper.status : null;
+  const needsTwoFactor = wrapperStatus?.auth_state === "awaiting_2fa";
+  const setupReady = setupStatus?.phase === "ready";
+  const authGuidance = {
+    challengeExpired: t("settings.wrapper_challenge_expired"),
+    workerBusy: t("settings.wrapper_worker_busy"),
+  };
 
   const refreshSetup = useCallback(async () => {
     try {
@@ -51,15 +58,6 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
       const status = (await response.json()) as WrapperSetupStatus;
       setSetupStatus(status);
       setSetupBusy(!["idle", "ready", "error"].includes(status.phase));
-      if (status.phase === "ready") {
-        setForm((prev) => ({
-          ...prev,
-          use_wrapper: true,
-          wrapper_url: "http://127.0.0.1",
-          wrapper_decrypt_host: "127.0.0.1",
-          wrapper_decrypt_port: 10020,
-        }));
-      }
     } catch {
       /* desktop backend is still starting */
     }
@@ -135,8 +133,6 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
     try {
       const params = new URLSearchParams();
       if (name === "ffmpeg" && path) params.set("ffmpeg_path", path);
-      if (name === "MP4Box" && path) params.set("mp4box_path", path);
-      if (name === "N_m3u8DL-RE" && path) params.set("nm3u8dlre_path", path);
       const res = await fetch(`/api/dependencies?${params.toString()}`);
       const data = (await res.json()) as DependencyCheckResponse;
       setDeps(data.dependencies);
@@ -156,21 +152,30 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
     setForm((prev) => ({
       ...prev,
       use_wrapper: useWrapper,
-      codec_song: !useWrapper && prev.codec_song === "alac" ? "aac-web" : prev.codec_song,
+      codec_song: !useWrapper && isAlacCodec(prev.codec_song) ? "aac-web" : prev.codec_song,
     }));
   };
 
-  const checkWrapper = useCallback(async () => {
-    try {
-      setWrapperStatus(await getWrapperStatus(form.wrapper_url));
-      setAuthError("");
-    } catch (error) {
-      setWrapperStatus(null);
-      setAuthError(error instanceof Error ? error.message : t("settings.wrapper_unreachable"));
-    }
+  const checkWrapper = useCallback(() => {
+    wrapperCheckRef.current?.abort();
+    const check = new AbortController();
+    wrapperCheckRef.current = check;
+    return getWrapperStatus(form.wrapper_url, check.signal).then(
+      (status) => {
+        if (check.signal.aborted) return;
+        setCheckedWrapper({ url: form.wrapper_url, status });
+        setAuthError("");
+      },
+      (error: unknown) => {
+        if (check.signal.aborted) return;
+        setCheckedWrapper(null);
+        setAuthError(error instanceof Error ? error.message : t("settings.wrapper_unreachable"));
+      },
+    );
   }, [form.wrapper_url, t]);
 
   const loginWrapper = async () => {
+    wrapperCheckRef.current?.abort();
     setAuthBusy(true);
     setAuthError("");
     try {
@@ -180,12 +185,15 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
         body: JSON.stringify({ wrapper_url: form.wrapper_url, apple_id: appleId, password }),
       });
       if (response.status === 202) {
-        setNeedsTwoFactor(true);
+        if (wrapperStatus) setCheckedWrapper({
+          url: form.wrapper_url,
+          status: { ...wrapperStatus, auth_state: "awaiting_2fa" },
+        });
       } else if (!response.ok) {
-        setAuthError(await readWrapperAuthError(response, t("settings.wrapper_login_failed"),
-          t("settings.wrapper_error_code"), t("settings.wrapper_network_hint")));
+        const message = await readWrapperAuthError(response, t("settings.wrapper_login_failed"), authGuidance);
+        await checkWrapper();
+        setAuthError(message);
       } else {
-        setNeedsTwoFactor(false);
         await checkWrapper();
       }
     } catch {
@@ -198,6 +206,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
   };
 
   const submitTwoFactor = async () => {
+    wrapperCheckRef.current?.abort();
     setAuthBusy(true);
     setAuthError("");
     try {
@@ -207,12 +216,12 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
         body: JSON.stringify({ wrapper_url: form.wrapper_url, code: twoFactorCode }),
       });
       if (!response.ok) {
-        setAuthError(await readWrapperAuthError(response, t("settings.wrapper_2fa_failed"),
-          t("settings.wrapper_error_code"), t("settings.wrapper_network_hint")));
+        const message = await readWrapperAuthError(response, t("settings.wrapper_2fa_failed"), authGuidance);
+        await checkWrapper();
+        setAuthError(message);
         return;
       }
-      setNeedsTwoFactor(false);
-      await checkWrapper();
+      if (response.status !== 202) await checkWrapper();
     } catch {
       setAuthError(t("settings.wrapper_2fa_failed"));
     } finally {
@@ -222,13 +231,16 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
   };
 
   const logoutWrapper = async () => {
+    wrapperCheckRef.current?.abort();
     setAuthBusy(true);
+    setAuthError("");
     try {
       const params = new URLSearchParams({ wrapper_url: form.wrapper_url });
       const response = await fetch(`/api/wrapper/login?${params.toString()}`, { method: "DELETE" });
-      if (!response.ok) throw new Error();
-      setWrapperStatus(null);
-      setNeedsTwoFactor(false);
+      if (!response.ok) {
+        setAuthError(await readWrapperAuthError(response, t("settings.wrapper_logout_failed"), authGuidance));
+        return;
+      }
       await checkWrapper();
     } catch {
       setAuthError(t("settings.wrapper_logout_failed"));
@@ -268,16 +280,9 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
 
   useEffect(() => {
     if (!loaded || !form.use_wrapper) return;
-    getWrapperStatus(form.wrapper_url)
-      .then((status) => {
-        setWrapperStatus(status);
-        setAuthError("");
-      })
-      .catch((error: unknown) => {
-        setWrapperStatus(null);
-        setAuthError(error instanceof Error ? error.message : t("settings.wrapper_unreachable"));
-      });
-  }, [loaded, form.use_wrapper, form.wrapper_url, t]);
+    void checkWrapper();
+    return () => wrapperCheckRef.current?.abort();
+  }, [loaded, form.use_wrapper, checkWrapper, setupReady]);
 
   // ── download progress states ──────────────────────────
   const activeDownloads = Object.entries(downloadProgress).filter(
@@ -392,7 +397,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
 
         <Section title={t("settings.authentication")}>
           <Row label={t("settings.auth_mode")}>
-            <select className="input" value={form.use_wrapper ? "wrapper" : "cookies"} onChange={(e) => setAuthMode(e.target.value === "wrapper")}>
+            <select className="input" disabled={authBusy} value={form.use_wrapper ? "wrapper" : "cookies"} onChange={(e) => setAuthMode(e.target.value === "wrapper")}>
               <option value="wrapper">Wrapper v2</option>
               <option value="cookies">Cookies</option>
             </select>
@@ -401,21 +406,28 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
             <div className="border-t px-4 py-3" style={{ borderColor: "var(--card-border)" }}>
               <label className="mb-1 block text-[10.5px]" style={{ color: "var(--text-dim)" }}>{t("settings.wrapper_url")}</label>
               <div className="flex gap-2">
-                <input className="input" value={form.wrapper_url} onChange={(e) => set("wrapper_url", e.target.value)} />
+                <input className="input" disabled={authBusy} value={form.wrapper_url} onChange={(e) => {
+                  setCheckedWrapper(null);
+                  setTwoFactorCode("");
+                  setAuthError("");
+                  set("wrapper_url", e.target.value);
+                }} />
                 <button className="btn-secondary shrink-0 px-2.5 text-[10.5px]" disabled={authBusy} onClick={() => void checkWrapper()}>{t("settings.check")}</button>
               </div>
               {wrapperStatus && (
-                <p className="mt-2 text-[10.5px]" style={{ color: wrapperStatus.compatible && wrapperStatus.authenticated && wrapperStatus.playback_ready ? "#22c55e" : "var(--text-muted)" }}>
+                <p className="mt-2 text-[10.5px]" style={{ color: wrapperStatus.playback_ready ? "#22c55e" : "var(--text-muted)" }}>
                   {!wrapperStatus.compatible
                     ? t("settings.wrapper_incompatible")
-                    : !wrapperStatus.playback_ready
-                      ? t("settings.wrapper_not_ready")
-                      : wrapperStatus.authenticated
+                    : needsTwoFactor
+                      ? t("settings.wrapper_awaiting_2fa")
+                      : wrapperStatus.playback_ready
                         ? t("settings.wrapper_ready")
-                        : t("settings.wrapper_logged_out")}
+                        : wrapperStatus.auth_state === "expired"
+                          ? t("settings.wrapper_session_expired")
+                          : t("settings.wrapper_logged_out")}
                 </p>
               )}
-              {!wrapperStatus?.authenticated && !needsTwoFactor && (
+              {wrapperStatus?.compatible && !wrapperStatus.authenticated && !needsTwoFactor && (
                 <div className="mt-3 space-y-2">
                   <input className="input" type="email" autoComplete="username" placeholder={t("settings.apple_id")} value={appleId} onChange={(e) => setAppleId(e.target.value)} />
                   <input className="input" type="password" autoComplete="current-password" placeholder={t("settings.password")} value={password} onChange={(e) => setPassword(e.target.value)} />
@@ -444,11 +456,13 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
         {/* ══════ Codec & Format ══════ */}
         <Section title="Codec & Format">
           <Row label={t("settings.codec")}>
-            <select className="input" value={form.codec_song} onChange={(e) => setForm((prev) => ({ ...prev, codec_song: e.target.value, audio_format: e.target.value === "alac" ? "" : prev.audio_format }))}>
+            <select className="input" value={form.codec_song} onChange={(e) => setForm((prev) => ({ ...prev, codec_song: e.target.value, audio_format: isAlacCodec(e.target.value) ? "" : prev.audio_format }))}>
               <option value="aac-web">AAC (web)</option>
               <option value="aac-he-web">AAC-HE (web)</option>
               <option value="atmos">Dolby Atmos</option>
               <option value="alac" disabled={!form.use_wrapper}>{t("download.alac")}</option>
+              <option value="alac-lossless" disabled={!form.use_wrapper}>{t("download.alac_lossless")}</option>
+              <option value="alac-hires" disabled={!form.use_wrapper}>{t("download.alac_hires")}</option>
             </select>
           </Row>
           <Row label={t("settings.codec_mv")}>
@@ -462,12 +476,6 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
               <option value="lrc">LRC ({locale === "zh" ? "标准歌词" : "Standard"})</option>
               <option value="ttml">TTML ({locale === "zh" ? "逐字及富文本" : "Word-by-word"})</option>
               <option value="srt">SRT ({locale === "zh" ? "字幕格式" : "Subtitles"})</option>
-            </select>
-          </Row>
-          <Row label={t("settings.mode")}>
-            <select className="input" value={form.download_mode} onChange={(e) => set("download_mode", e.target.value)}>
-              <option value="ytdlp">ytdlp</option>
-              <option value="nm3u8dlre">N_m3u8DL-RE</option>
             </select>
           </Row>
           <Row label={t("settings.cover")}>
@@ -526,37 +534,6 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
               checking={checking === "ffmpeg"}
               onCheck={() => checkDep("ffmpeg", form.ffmpeg_path)}
             />
-            <DepRow
-              label={t("settings.mp4box_path")}
-              value={form.mp4box_path}
-              onChange={(v) => set("mp4box_path", v)}
-              dep={getDep("MP4Box")}
-              checking={checking === "MP4Box"}
-              onCheck={() => checkDep("MP4Box", form.mp4box_path)}
-            />
-            <DepRow
-              label={t("settings.nm3u8dlre_path")}
-              value={form.nm3u8dlre_path}
-              onChange={(v) => set("nm3u8dlre_path", v)}
-              dep={getDep("N_m3u8DL-RE")}
-              checking={checking === "N_m3u8DL-RE"}
-              onCheck={() => checkDep("N_m3u8DL-RE", form.nm3u8dlre_path)}
-            />
-            {form.use_wrapper && (
-              <>
-                <DepRow
-                  label={t("settings.wrapper_decrypt_host")}
-                  value={form.wrapper_decrypt_host}
-                  onChange={(v) => set("wrapper_decrypt_host", v)}
-                  dep={null}
-                  checking={false}
-                  onCheck={() => {}}
-                />
-                <Row label={t("settings.wrapper_decrypt_port")}>
-                  <input className="input" type="number" min={1} max={65535} value={form.wrapper_decrypt_port} onChange={(e) => set("wrapper_decrypt_port", Number(e.target.value))} />
-                </Row>
-              </>
-            )}
             <DepRow
               label={t("settings.output_path")}
               value={form.output_path}

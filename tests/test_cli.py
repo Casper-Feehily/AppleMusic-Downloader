@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import sys
 import unittest
-import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -18,67 +17,49 @@ PLAYLIST_URL = (
 
 
 class CliRoutingTests(unittest.TestCase):
-    def test_passthrough_reports_parse_progress_and_restores_upstream(self) -> None:
-        from gamdl.cli import cli as upstream
+    def test_legacy_wrapper_arguments_use_gamdl4_rip_and_keep_flat_layout(self) -> None:
+        from gamdl.cli.commands import runner
+        from gamdl.download import Tags
 
-        logs = []
-        original_argv = sys.argv
+        original_formatter = runner._formatter
 
-        class Downloader:
-            base = SimpleNamespace()
+        with TemporaryDirectory() as directory:
+            async def run_rip(options):
+                self.assertEqual(options.auth_mode, "wrapper")
+                self.assertEqual(options.wrapper_url, "http://127.0.0.1:8080")
+                self.assertEqual(options.urls, (PLAYLIST_URL,))
+                self.assertEqual(options.song_codec_priority, ("alac", "aac"))
+                paths = runner._formatter(options)
+                tags = Tags(title="Same", artist="Artist", album="Album")
+                for identity, name in (("1", "Same.m4a"), ("2", "Same（1）.m4a")):
+                    media = SimpleNamespace(type="songs", id=identity)
+                    path = paths.get_media_path(media, tags, extension=".m4a")
+                    self.assertEqual(path, Path(directory) / name)
+                return 0
 
-            async def get_download_item_from_url(self, url):
-                yield SimpleNamespace(media=SimpleNamespace(
-                    partial=True, error=None, media_metadata={
-                        "type": "playlists", "relationships": {"tracks": {"data": [{"id": "1"}]}},
-                    },
-                ))
-                media = SimpleNamespace(partial=True, error=None, media_metadata={
-                    "type": "songs", "attributes": {"name": "Test Song"},
-                })
-                yield SimpleNamespace(media=media)
-                media.partial = False
-                yield SimpleNamespace(media=media)
+            with patch.object(runner, "run_rip", run_rip):
+                cli_module._passthrough_to_gamdl([
+                    "--no-config", "--use-wrapper",
+                    "--wrapper-url", "http://127.0.0.1:8080",
+                    "--wrapper-decrypt-port", "10020",
+                    "--song-codec-priority", "alac,aac", "-o", directory,
+                    "--output-layout", "flat", PLAYLIST_URL,
+                ])
 
-        def main(**_params):
-            self.assertEqual(sys.argv, ["gamdl", *args])
-
-            async def parse():
-                return [item async for item in upstream.AppleMusicDownloader().get_download_item_from_url(PLAYLIST_URL)]
-
-            self.assertEqual(len(asyncio.run(parse())), 3)
-
-        logger = SimpleNamespace(bind=lambda **kwargs: SimpleNamespace(info=logs.append))
-        with (
-            TemporaryDirectory() as directory,
-            patch.object(upstream, "AppleMusicDownloader", Downloader),
-            patch.object(upstream.main, "callback", main),
-            patch.object(upstream, "logger", logger),
-        ):
-            args = ["--config-path", str(Path(directory) / "config.ini"), PLAYLIST_URL]
-            with self.assertRaises(SystemExit) as result:
-                cli_module._passthrough_to_gamdl(args)
-            self.assertIs(upstream.AppleMusicDownloader, Downloader)
-
-        self.assertEqual(result.exception.code, 0)
-        self.assertIs(sys.argv, original_argv)
-        self.assertTrue(any('Resolving track 1/1: "Test Song"' in line for line in logs))
-        self.assertTrue(any('Parsed 1/1: "Test Song"' in line for line in logs))
+        self.assertIs(runner._formatter, original_formatter)
 
     def test_passthrough_restores_upstream_after_exception(self) -> None:
-        from gamdl.cli import cli as upstream
+        from gamdl.cli.commands import runner
+        from gamdl.cli.main import main as upstream
 
-        downloader = upstream.AppleMusicDownloader
+        formatter = runner._formatter
+        command = upstream.commands["rip"]
         argv = sys.argv
-        with (
-            TemporaryDirectory() as directory,
-            patch.object(upstream.main, "callback", side_effect=RuntimeError("test failure")),
-        ):
+        with patch.object(runner, "run_rip", side_effect=RuntimeError("test failure")):
             with self.assertRaisesRegex(RuntimeError, "test failure"):
-                cli_module._passthrough_to_gamdl(
-                    ["--config-path", str(Path(directory) / "config.ini"), PLAYLIST_URL],
-                )
-        self.assertIs(upstream.AppleMusicDownloader, downloader)
+                cli_module._passthrough_to_gamdl(["--no-config", PLAYLIST_URL])
+        self.assertIs(runner._formatter, formatter)
+        self.assertIs(upstream.commands["rip"], command)
         self.assertIs(sys.argv, argv)
 
     def test_gamdl_arguments_are_forwarded_unchanged(self) -> None:

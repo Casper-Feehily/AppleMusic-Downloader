@@ -8,7 +8,7 @@ from typing import get_args
 import click
 
 from amdl import __version__
-from amdl.output_layout import OutputLayout, OutputNames
+from amdl.output_layout import LayoutDownloader, OutputLayout, OutputNames, OutputPathFormatter
 
 
 @click.group(invoke_without_command=True)
@@ -95,68 +95,138 @@ def main() -> None:
     _passthrough_to_gamdl(args)
 
 
-def _remember_output_layout(ctx: click.Context, _option: click.Option, value: OutputLayout) -> None:
-    ctx.meta["output_layout"] = value
+def _download_arguments(args: list[str], commands: set[str]) -> list[str]:
+    """Accept Gamdl subcommands as well as AMDL's existing URL syntax."""
+    root_options = []
+    aliases = {
+        "-o": "--output-dir",
+        "--output-path": "--output-dir",
+        "--wvd-path": "--device-path",
+        "--no-synced-lyrics": "--no-lyrics-file",
+        "--synced-lyrics-format": "--lyrics-file-format",
+        "--use-wrapper": "--auth-mode=wrapper",
+    }
+    translated = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        name, sep, value = arg.partition("=")
+        if name in {"--config", "--config-path", "--no-config", "--no-config-file"}:
+            root_name = {"--config-path": "--config", "--no-config-file": "--no-config"}.get(name, name)
+            root_options.append(root_name + sep + value)
+            if root_name == "--config" and not sep and index + 1 < len(args):
+                index += 1
+                root_options.append(args[index])
+        elif name in {"--wrapper-decrypt-host", "--wrapper-decrypt-port"}:
+            if not sep and index + 1 < len(args):
+                index += 1
+        elif arg == "-c":
+            translated.extend(["--auth-mode=cookies", "--cookies-path"])
+        elif name == "--wrapper-url" and (sep or index + 1 < len(args)):
+            if not sep:
+                index += 1
+                value = args[index]
+            if value.rstrip("/") == "http://127.0.0.1":
+                value = "http://127.0.0.1:8080"
+            translated.extend([name, value])
+        elif arg == "--read-urls-as-txt":
+            pass  # Gamdl 4 expands URL lists automatically.
+        elif arg == "--":
+            translated.extend(args[index:])
+            break
+        else:
+            translated.append(aliases.get(name, name) + sep + value)
+        index += 1
 
-
-class _DownloadCommand(click.Command):
-    def get_params(self, ctx: click.Context) -> list[click.Parameter]:
-        # gamdl reads command.params directly to populate its config dataclass.
-        # Add the AMDL option only to Click's parsing and help.
-        return [*super().get_params(ctx), click.Option(
-            ["--output-layout"],
-            type=click.Choice(get_args(OutputLayout)),
-            default="artist_album",
-            show_default=True,
-            expose_value=False,
-            callback=_remember_output_layout,
-            help="Save by artist and album, by artist only, or directly in the output directory.",
-        )]
+    if translated and translated[0] not in commands | {"--help", "--version", "-v"}:
+        translated.insert(0, "rip")
+    return [*root_options, *translated]
 
 
 def _passthrough_to_gamdl(args: list[str]) -> None:
-    """Keep gamdl's CLI options and add AMDL download behavior."""
-    from types import SimpleNamespace
+    from copy import copy
 
-    from gamdl.cli import cli as gamdl_cli
-    from amdl.core_downloader import _parse_items_with_progress
+    from gamdl.cli.commands import runner
+    from gamdl.cli.main import main as upstream
 
-    original_downloader = gamdl_cli.AppleMusicDownloader
-    original_argv = sys.argv
-    upstream_command = gamdl_cli.main
-    command = _DownloadCommand(
-        name=upstream_command.name,
-        callback=upstream_command.callback,
-        params=upstream_command.params,
-        context_settings=upstream_command.context_settings,
-        help=upstream_command.help,
-    )
+    command = copy(upstream)
+    command.commands = upstream.commands.copy()
+    rip = copy(upstream.commands["rip"])
+    original = rip.callback
 
-    class ProgressDownloader(original_downloader):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            layout = click.get_current_context().meta["output_layout"]
-            self.output_names = OutputNames.for_layout(self.base, layout)
+    def run_with_layout(output_layout, synced_lyrics_only, **options):
+        if synced_lyrics_only:
+            _download_synced_lyrics(output_layout, **options)
+            return
+        formatter = runner._formatter
+        downloader = runner.Downloader
 
-        async def get_download_item_from_url(self, url):
-            source = SimpleNamespace(get_download_item_from_url=super().get_download_item_from_url)
-            log = gamdl_cli.logger.bind(action="Parsing")
-            log.info("Fetching song or playlist information…")
-            async for item in _parse_items_with_progress(source, url, log):
-                yield item
+        def make_formatter(settings):
+            upstream_paths = formatter(settings)
+            options = vars(upstream_paths).copy()
+            root = options.pop("output_dir")
+            paths = OutputPathFormatter(root, **options)
+            paths.names = OutputNames.for_layout(paths, output_layout)
+            paths.per_track_covers = paths.names is not None
+            return paths
 
-        async def download(self, item):
-            if self.output_names is not None and item.final_path:
-                self.output_names.assign(item, save_playlist=self.save_playlist)
-            await super().download(item)
+        runner._formatter = make_formatter
+        runner.Downloader = LayoutDownloader
+        try:
+            return original(**options)
+        finally:
+            runner._formatter = formatter
+            runner.Downloader = downloader
 
-    try:
-        gamdl_cli.AppleMusicDownloader = ProgressDownloader
-        sys.argv = ["gamdl", *args]
-        command(prog_name="amdl")
-    finally:
-        gamdl_cli.AppleMusicDownloader = original_downloader
-        sys.argv = original_argv
+    rip.callback = run_with_layout
+    rip.params = [*rip.params, click.Option(
+        ["--output-layout"],
+        type=click.Choice(get_args(OutputLayout)),
+        default="artist_album",
+        show_default=True,
+        help="Save by artist and album, by artist only, or directly in the output directory.",
+    ), click.Option(
+        ["--synced-lyrics-only"], is_flag=True, help="Save synchronized lyrics without downloading media.",
+    )]
+    command.commands["rip"] = rip
+    command(args=_download_arguments(args, set(command.commands)), prog_name="amdl")
+
+
+
+def _download_synced_lyrics(output_layout, **options) -> None:
+    from pathlib import Path
+
+    from gamdl.cli.commands.input_urls import expand_rip_inputs
+
+    from amdl.core_downloader import download_urls
+
+    urls = expand_rip_inputs(options["urls"])
+    if not urls:
+        raise click.UsageError("Provide at least one Apple Music URL or ISRC input")
+    use_wrapper = options["auth_mode"] == "wrapper"
+    cookies_path = options["cookies_path"]
+    if not use_wrapper and (not cookies_path or options["auth_mode"] == "media-user-token"):
+        raise click.UsageError("Lyrics-only downloads require Wrapper or an exported cookies file")
+    if download_urls(
+        urls=list(urls),
+        cookies_path=Path(cookies_path) if cookies_path else None,
+        use_wrapper=use_wrapper,
+        wrapper_url=options["wrapper_url"],
+        output_path=Path(options["output_dir"] or "./Apple Music"),
+        output_layout=output_layout,
+        synced_lyrics_only=True,
+        synced_lyrics_format=options["lyrics_file_format"],
+        overwrite=options["overwrite"],
+        language=options["language"],
+        template_folder_album=options["album_folder_template"],
+        template_folder_compilation=options["compilation_folder_template"],
+        template_folder_no_album=options["no_album_folder_template"],
+        template_file_single_disc=options["single_disc_file_template"],
+        template_file_multi_disc=options["multi_disc_file_template"],
+        template_file_no_album=options["no_album_file_template"],
+        truncate=options["truncate"],
+    ):
+        raise SystemExit(1)
 
 
 _HELP = f"""\
@@ -164,32 +234,13 @@ AppleMusic Downloader (amdl) v{__version__}
 
 Usage:
   amdl server [--host HOST] [--port PORT]   Start API server
-  amdl desktop                               Launch desktop app
-  amdl <gamdl args...>                       Download songs, albums or playlists
-
-Download options:
-  -c, --cookies-path PATH          Path to cookies.txt for cookie-based downloads
-  -o, --output-path PATH           Output directory
-  --output-layout LAYOUT           artist_album (default), artist, or flat
-  --use-wrapper                    Use Wrapper for account, playback and decryption
-  --song-codec-priority CSV        Comma-separated codec priority (e.g. alac,aac-web)
-  --synced-lyrics-format FORMAT    Synced lyrics format (lrc, srt, ttml)
-  --synced-lyrics-only             Download synced lyrics only
-  --no-synced-lyrics               Skip synced lyrics
-  --save-cover                     Save cover art as a separate file
-  --download-mode MODE             Download engine (ytdlp, nm3u8dlre)
-  --overwrite                      Overwrite existing files
-
-Server options:
-  --host HOST        Listen address (default: 127.0.0.1)
-  --port PORT        Listen port (default: 8000)
-  --log-level LEVEL  Log level: debug, info, warning, error (default: info)
+  amdl desktop                            Launch desktop app
+  amdl rip [OPTIONS] URL...               Download songs, albums or playlists
+  amdl --gamdl-help                       Show all Gamdl commands
+  amdl rip --help                         Show download options
 
 Examples:
-  amdl server --host 0.0.0.0 --port 8000
-  amdl desktop
-  amdl -c /path/to/cookies.txt "https://music.apple.com/..."
-  amdl -c /path/to/cookies.txt "https://music.apple.com/.../playlist/.../pl..."
-  amdl -c /path/to/cookies.txt -o "./Music" --output-layout flat "https://music.apple.com/..."
-  amdl --gamdl-help                          Show all gamdl CLI options
+  amdl rip --auth-mode wrapper --song-codec alac URL
+  amdl rip --auth-mode cookies --cookies-path cookies.txt --output-dir ./Music URL
+  amdl -c cookies.txt -o ./Music --output-layout flat URL
 """

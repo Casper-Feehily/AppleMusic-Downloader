@@ -1,73 +1,32 @@
-"""Core download API — thin wrapper around gamdl's embedding API."""
+"""AMDL download orchestration using the Gamdl 4 embedding API."""
 
 from __future__ import annotations
 
 import asyncio
-import errno
 import json
 import logging
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
-import threading
-import traceback
+from contextlib import AsyncExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, TypedDict
-from urllib.parse import parse_qs, urlparse
-from xml.dom import Node, minidom
 
-import structlog
-
-# ── Python version guard ────────────────────────────────
-_MIN_PYTHON = (3, 10)
-if sys.version_info[:2] < _MIN_PYTHON:
-    raise RuntimeError(f"Python {sys.version_info[0]}.{sys.version_info[1]} too old")
-
-if sys.platform == "win32":
-    os.environ.setdefault("ANYIO_BACKEND", "asyncio")
-
-# ── gamdl imports ───────────────────────────────────────
+import httpx
 from gamdl.api import AppleMusicApi, WrapperApi
-from gamdl.downloader import (
-    AppleMusicBaseDownloader,
-    AppleMusicDownloader,
-    AppleMusicMusicVideoDownloader,
-    AppleMusicSongDownloader,
-    AppleMusicUploadedVideoDownloader,
-    DownloadMode,
-)
-from gamdl.downloader.exceptions import (
-    GamdlDownloaderMediaFileExistsError,
-    GamdlDownloaderSyncedLyricsOnlyError,
-)
-from gamdl.interface import (
-    AppleMusicBaseInterface,
-    AppleMusicInterface,
-    AppleMusicMedia,
-    AppleMusicMusicVideoInterface,
-    AppleMusicSongInterface,
-    AppleMusicUploadedVideoInterface,
-    CoverFormat,
-    MediaRating,
-    MediaTags,
-    MediaType,
-    MusicVideoCodec,
-    SongCodec,
-    SyncedLyricsFormat,
-    UploadedVideoQuality,
-)
-from gamdl.interface.exceptions import (
-    GamdlInterfaceDecryptionNotAvailableError,
-    GamdlInterfaceMediaNotStreamableError,
-)
-from gamdl.interface.types import Cover, DecryptionKeyAv, StreamInfoAv
+from gamdl.download import MediaStatus, PlaylistTags, TagResolver, Tags
+from gamdl.download.publication import publish_bytes
+from gamdl.drm import Drm
+from gamdl.media import DEFAULT_AUTO_SELECT, MediaResolver, MusicVideo, SelectionKind, Song
 
+from amdl.enums import CoverFormat, DownloadMode, MusicVideoCodec, SongCodec, SyncedLyricsFormat, UploadedVideoQuality
 from amdl.existing_library import ExistingLibrary, write_existing_playlist_entry
-from amdl.output_layout import OutputLayout, OutputNames
+from amdl.output_layout import LayoutDownloader, OutputLayout, OutputNames, OutputPathFormatter
 
 LogCallback = Callable[[str], None]
+
+
 class PlaylistParseProgress(TypedDict):
     completed: int
     total: int | None
@@ -75,96 +34,8 @@ class PlaylistParseProgress(TypedDict):
 
 
 ParseProgressCallback = Callable[[PlaylistParseProgress | None], object]
-_PUBLICATION_LOCK = threading.Lock()
 
 
-async def _parse_items_with_progress(dl, url: str, log, callback=None):
-    """Report metadata resolution separately from completed file downloads."""
-    completed = 0
-    total = None
-    collection_types = {"playlists", "library-playlists", "albums", "library-albums", "artists"}
-    # Retain objects so streaming CLI consumption cannot reuse a resolved id.
-    resolved_media: dict[int, object] = {}
-    resolved_playlist_positions: set[int] = set()
-
-    async def report(title: str = ""):
-        if callback:
-            result = callback({"completed": completed, "total": total, "current_title": title})
-            if asyncio.iscoroutine(result):
-                await result
-
-    await report()
-    async for item in dl.get_download_item_from_url(url):
-        media = item.media
-        metadata = media.media_metadata if isinstance(media.media_metadata, dict) else {}
-        media_type = metadata.get("type")
-        if media_type in collection_types:
-            tracks = metadata.get("relationships", {}).get("tracks", {}).get("data")
-            if tracks is not None:
-                completed = 0
-                resolved_media.clear()
-                resolved_playlist_positions.clear()
-                total = len(tracks)
-                log.info(f"Found {total} tracks; resolving metadata")
-                await report()
-        else:
-            if total is None:
-                total = getattr(media, "total", None) or None
-            title = metadata.get("attributes", {}).get("name", "?")
-            position = getattr(media, "index", None) if getattr(media, "playlist_metadata", None) else None
-            already_resolved = (
-                position in resolved_playlist_positions if position is not None else id(media) in resolved_media
-            )
-            if already_resolved:
-                yield item
-                continue
-            if media.partial and not getattr(media, "error", None):
-                log.info(f'Resolving track {completed + 1}/{total if total is not None else "?"}: "{title}"')
-                await report(title)
-            else:
-                if position is None:
-                    resolved_media[id(media)] = media
-                else:
-                    resolved_playlist_positions.add(position)
-                completed += 1
-                suffix = " (unavailable)" if media.error else ""
-                log.info(f'Parsed {completed}/{total if total is not None else "?"}: "{title}"{suffix}')
-                await report(title)
-        yield item
-
-
-def _song_codec_priority(codec: SongCodec) -> list[SongCodec]:
-    return [SongCodec.ALAC, SongCodec.AAC] if codec == SongCodec.ALAC else [codec]
-
-
-def _is_alac_codec(codec: str | None) -> bool:
-    return bool(codec and codec.lower().startswith("alac"))
-
-
-def _configure_gamdl_logging(level: str) -> None:
-    numeric_level = max(getattr(logging, level.upper(), logging.INFO), logging.INFO)
-    structlog.configure(
-        wrapper_class=structlog.make_filtering_bound_logger(numeric_level),
-    )
-
-
-def _normalize_playlist_tracks(items: list) -> None:
-    if not any(
-        getattr(getattr(item.media, "playlist_tags", None), "track", None) == 0
-        for item in items
-    ):
-        return
-
-    seen_media: set[int] = set()
-    for item in items:
-        media_key = id(item.media)
-        tags = getattr(item.media, "playlist_tags", None)
-        if tags is not None and media_key not in seen_media:
-            tags.track += 1
-            seen_media.add(media_key)
-
-
-# ── logger ──────────────────────────────────────────────
 class _CallbackHandler(logging.Handler):
     def __init__(self, cb: LogCallback) -> None:
         super().__init__(logging.DEBUG)
@@ -176,72 +47,11 @@ class _CallbackHandler(logging.Handler):
             self.handleError(record)
 
 def _get_logger(name: str, level: str, cb: LogCallback | None) -> logging.Logger:
-    log = logging.getLogger(name)
-    log.setLevel(level)
-    log.handlers.clear()
+    log = logging.Logger(name, level)
     h = _CallbackHandler(cb) if cb else logging.StreamHandler(sys.stdout)
     h.setFormatter(logging.Formatter("%(message)s" if cb else "[%(levelname)s] %(message)s"))
     log.addHandler(h)
     return log
-
-
-class _YtdlpLogger:
-    """Forward yt-dlp diagnostics into the AMDL task log.
-
-    yt-dlp sends retry and fragment messages through ``logger.debug`` even
-    when ``quiet`` is enabled. Mapping those messages to INFO is important
-    here: a fragment failure must remain visible instead of looking like a
-    successful download.
-    """
-
-    def __init__(self, log: logging.Logger) -> None:
-        self._log = log
-
-    @staticmethod
-    def _clean(message: object) -> str:
-        return str(message).strip()
-
-    def debug(self, message: object) -> None:
-        text = self._clean(message)
-        if not text or ("[download]" in text and "%" in text):
-            return
-        self._log.info("yt-dlp: %s", text.removeprefix("[debug] "))
-
-    def info(self, message: object) -> None:
-        self.debug(message)
-
-    def warning(self, message: object) -> None:
-        text = self._clean(message)
-        if text:
-            self._log.warning("yt-dlp: %s", text)
-
-    def error(self, message: object) -> None:
-        text = self._clean(message)
-        if text:
-            self._log.error("yt-dlp: %s", text)
-
-
-def _ytdlp_options(log: logging.Logger) -> dict:
-    """Return strict yt-dlp options for Apple Music HLS downloads."""
-    return {
-        "quiet": True,
-        "no_warnings": True,
-        "overwrites": True,
-        "noprogress": True,
-        "allow_unplayable_formats": True,
-        # Match gamdl's proven fragment concurrency. Do NOT add
-        # http_chunk_size: range-chunking on CENC HLS can cause
-        # "Conflicting range" errors.
-        "concurrent_fragment_downloads": 8,
-        # yt-dlp's API defaults are too permissive for a lossless archive:
-        # fragment_retries=0 and skip_unavailable_fragments=True can produce
-        # a playable but truncated file that still returns success.
-        "retries": 10,
-        "fragment_retries": 10,
-        "skip_unavailable_fragments": False,
-        "continuedl": False,
-        "logger": _YtdlpLogger(log),
-    }
 
 
 _DURATION_TOLERANCE_SECONDS = 2.0
@@ -346,425 +156,127 @@ def _resolve_ffprobe(ffmpeg_path: str) -> str:
     return find_binary("ffprobe") or "ffprobe"
 
 
-def _playlist_track_count(playlist: dict) -> int | None:
-    """Return Apple Music's advertised playlist track count."""
-    try:
-        value = playlist["attributes"]["trackCount"]
-        count = int(value)
-    except (KeyError, TypeError, ValueError):
-        return None
-    return count if count >= 0 else None
+class _VerifiedDownloader(LayoutDownloader):
+    """Check staged media before Gamdl atomically publishes it."""
 
-
-async def _fetch_playlist_page(api: AppleMusicApi, next_uri: str) -> dict:
-    """Fetch one ``next`` page using the exact URI supplied by Apple."""
-    parsed = urlparse(next_uri)
-    raw_params = parse_qs(parsed.query, keep_blank_values=True)
-    params = {
-        key: values[0] if len(values) == 1 else values
-        for key, values in raw_params.items()
-    }
-    if not parsed.path:
-        raise RuntimeError(f"Invalid playlist next URI: {next_uri}")
-    return await api._amp_request(parsed.path, params)
-
-
-async def _load_all_playlist_tracks(
-    api: AppleMusicApi,
-    playlist_response: dict,
-    log: logging.Logger,
-) -> None:
-    """Hydrate every track page before gamdl creates per-track download tasks.
-
-    Apple may cap the first *catalog* request at 100 tracks even when a larger
-    ``limit[tracks]`` is requested. gamdl 3.9.1 has an implicit loop, but this
-    explicit version uses Apple's exact ``next`` URI, detects cursor loops and
-    verifies the advertised ``trackCount``. Without that final check, a failed
-    second page can silently look like a successful short playlist download.
-    """
-    data = playlist_response.get("data") if isinstance(playlist_response, dict) else None
-    if not data or not isinstance(data[0], dict):
-        return
-
-    playlist = data[0]
-    relationships = playlist.get("relationships")
-    tracks_relation = relationships.get("tracks") if isinstance(relationships, dict) else None
-    if not isinstance(tracks_relation, dict):
-        return
-
-    tracks = tracks_relation.get("data")
-    if not isinstance(tracks, list):
-        tracks = []
-        tracks_relation["data"] = tracks
-
-    expected = _playlist_track_count(playlist)
-    log.info(
-        'Playlist "%s": first page has %d tracks (expected total: %s)',
-        playlist.get("id", "?"),
-        len(tracks),
-        expected if expected is not None else "unknown",
-    )
-
-    next_uri = tracks_relation.get("next")
-    seen_cursors: set[str] = set()
-    page_number = 1
-    while next_uri:
-        if next_uri in seen_cursors:
-            raise RuntimeError(f"Playlist pagination cursor repeated: {next_uri}")
-        seen_cursors.add(next_uri)
-
-        page = await _fetch_playlist_page(api, next_uri)
-        page_tracks = page.get("data", []) if isinstance(page, dict) else []
-        if not isinstance(page_tracks, list):
-            raise RuntimeError(f"Invalid playlist page payload at page {page_number + 1}")
-
-        tracks.extend(page_tracks)
-        page_number += 1
-        next_uri = page.get("next")
-        log.info(
-            'Playlist "%s": loaded page %d, %d tracks so far',
-            playlist.get("id", "?"),
-            page_number,
-            len(tracks),
-        )
-
-    # Keep gamdl's implicit pagination loop from requesting the same pages again.
-    tracks_relation["next"] = None
-
-    if expected is not None and len(tracks) != expected:
-        raise RuntimeError(
-            f'playlist pagination incomplete for "{playlist.get("id", "?")}": '
-            f"loaded {len(tracks)} of {expected} tracks after {page_number} page(s)"
-        )
-
-    log.info(
-        'Playlist "%s": pagination complete, %d/%s tracks loaded',
-        playlist.get("id", "?"),
-        len(tracks),
-        expected if expected is not None else "?",
-    )
-
-
-def _install_playlist_pagination(api: AppleMusicApi, log: logging.Logger) -> None:
-    """Wrap both catalog and library playlist requests with full pagination."""
-    original_catalog = api.get_playlist
-    original_library = api.get_library_playlist
-
-    async def catalog_with_all_tracks(*args, **kwargs):
-        response = await original_catalog(*args, **kwargs)
-        await _load_all_playlist_tracks(api, response, log)
-        return response
-
-    async def library_with_all_tracks(*args, **kwargs):
-        response = await original_library(*args, **kwargs)
-        await _load_all_playlist_tracks(api, response, log)
-        return response
-
-    api.get_playlist = catalog_with_all_tracks  # type: ignore[method-assign]
-    api.get_library_playlist = library_with_all_tracks  # type: ignore[method-assign]
-
-
-# ── binary resolver ─────────────────────────────────────
-def _format_ttml(raw_ttml: str) -> str:
-    """Indent structural XML while preserving mixed content in lyric lines."""
-    document = minidom.parseString(raw_ttml)
-
-    def format_node(node, indent: str) -> str:
-        if (
-            node.nodeType != Node.ELEMENT_NODE
-            or node.localName in {"p", "text"}
-            or node.getAttribute("xml:space") == "preserve"
-            or any(
-                child.nodeType == Node.CDATA_SECTION_NODE
-                or (child.nodeType == Node.TEXT_NODE and child.data.strip())
-                for child in node.childNodes
-            )
-        ):
-            return indent + node.toxml()
-        children = [
-            child for child in node.childNodes
-            if child.nodeType != Node.TEXT_NODE
-        ]
-        if not children:
-            return indent + node.toxml()
-
-        # Write just the opening tag, retaining the original namespace prefixes.
-        opening = node.cloneNode(deep=False).toxml()[:-2] + ">"
-        return "\n".join([
-            indent + opening,
-            *(format_node(child, indent + "  ") for child in children),
-            indent + f"</{node.tagName}>",
-        ])
-
-    return '<?xml version="1.0" encoding="utf-8"?>\n' + "\n".join(
-        format_node(node, "") for node in document.childNodes
-    ) + "\n"
-
-
-def _first_playback_song(playback: dict | None) -> dict:
-    songs = playback.get("songList") if isinstance(playback, dict) else None
-    if isinstance(songs, list) and songs and isinstance(songs[0], dict):
-        return songs[0]
-    return {}
-
-
-class _SongInterface(AppleMusicSongInterface):
-    def __init__(
-        self, *, language: str, no_synced_lyrics: bool, log: logging.Logger,
-        save_cover: bool = False, **kwargs,
-    ):
-        super().__init__(**kwargs)
-        self.language = language
-        self.no_synced_lyrics = no_synced_lyrics
-        self.save_cover = save_cover
+    def __init__(self, *, ffprobe: str, log: logging.Logger, **options):
+        super().__init__(**options)
+        self.ffprobe = ffprobe
         self.log = log
 
-    def _get_lyrics(self, lyrics_ttml: str):
-        lyrics = super()._get_lyrics(lyrics_ttml)
-        if lyrics.synced and self.synced_lyrics_format == SyncedLyricsFormat.TTML:
-            lyrics.synced = _format_ttml(lyrics_ttml)
-        return lyrics
+    async def _prepare_file(self, media, directory, **options):
+        prepared = await super()._prepare_file(media, directory, **options)
+        metadata = await media.get_metadata()
+        await asyncio.to_thread(
+            _validate_media_duration, prepared.path, _expected_duration_seconds(metadata),
+            self.ffprobe, self.log,
+        )
+        return prepared
 
-    async def get_lyrics(self, song_metadata: dict):
-        attrs = song_metadata.get("attributes", {})
-        if self.no_synced_lyrics or not attrs.get("hasLyrics"):
-            return None
-        song_id = song_metadata.get("id")
-        if (
-            self.synced_lyrics_format == SyncedLyricsFormat.TTML
-            and song_id
-            and not (attrs.get("playParams") or {}).get("isLibrary")
-        ):
-            api = self.base.apple_music_api
-            try:
-                result = await api._amp_request(
-                    f"/v1/catalog/{api.storefront}/songs/{song_id}/syllable-lyrics",
-                    params={"l": self.language, "extend": "ttmlLocalizations"},
-                )
-                for entry in result.get("data", []):
-                    lyrics_attrs = entry.get("attributes", {})
-                    localized = lyrics_attrs.get("ttmlLocalizations")
-                    if isinstance(localized, dict):
-                        language = self.language.casefold()
-                        localized = next(
-                            (value for key, value in localized.items() if key.casefold() == language),
-                            localized.get(language.split("-")[0]) or localized.get("zh-Hans")
-                            or next(iter(localized.values()), None),
-                        )
-                    for ttml in (localized, lyrics_attrs.get("ttml")):
-                        if isinstance(ttml, str) and ttml:
-                            lyrics = self._get_lyrics(ttml)
-                            if lyrics.synced:
-                                self.log.info("Retrieved syllable/translated TTML for song %s", song_id)
-                                return lyrics
-            except Exception as error:
-                self.log.debug("Syllable lyrics unavailable for %s: %s", song_id, error)
-        # Catalog entries can offer lyrics even when no media stream is available.
-        if not attrs.get("playParams"):
-            song_metadata = {**song_metadata, "attributes": {**attrs, "playParams": {}}}
-        return await super().get_lyrics(song_metadata)
 
-    async def _get_web_stream_info(self, webplayback: dict | None, codec: SongCodec):
-        stream = await super()._get_web_stream_info(webplayback, codec)
-        if stream and not stream.audio_track.codec:
-            stream.audio_track.codec = codec.value
-        return stream
+async def _notify(callback, *args):
+    if callback is not None:
+        result = callback(*args)
+        if asyncio.iscoroutine(result):
+            await result
 
-    async def _get_song_decryption_key(
-        self, stream: StreamInfoAv, media_id: str,
-    ) -> DecryptionKeyAv | None:
-        audio = stream.audio_track
-        if audio.drm_free:
-            return None
-        if audio.widevine_pssh:
-            return DecryptionKeyAv(
-                audio_track=await self.base.get_decryption_key(audio.widevine_pssh, media_id),
-            )
-        if not self.base.wrapper_api or not audio.fairplay_key:
-            raise GamdlInterfaceDecryptionNotAvailableError(media_id=media_id)
+
+async def _playlist_track_count(api, playlist, log):
+    try:
+        if playlist.is_library:
+            response = await api.get_library_playlist(playlist.id, include="catalog", limit=1)
+        else:
+            response = await api.get_playlist(playlist.id, limit_tracks=1)
+        resource = response["data"][0]
+        attrs = resource.get("attributes", {})
+        tracks = (resource.get("relationships", {}).get("tracks") or {}).get("meta", {})
+        count = attrs.get("trackCount") or tracks.get("total")
+        return count if type(count) is int and count > 0 else None
+    except Exception as error:
+        log.debug("Playlist size unavailable: %s", error)
         return None
 
-    async def _resolve_song_stream(
-        self, media: AppleMusicMedia, webplayback: dict | None, playback: dict | None,
-    ) -> tuple[StreamInfoAv, DecryptionKeyAv | None]:
-        # Let gamdl resolve native codecs first. Probe web codecs separately so
-        # a native manifest or license failure cannot hide a usable web stream.
-        fallback_codecs = (
-            [codec for codec in self.codec_priority if codec.is_web]
-            if webplayback and not media.is_library and not self.codec_priority[0].is_web
-            else []
-        )
+
+async def _discover_tracks(resolver, urls, *, log, progress):
+    tracks = []
+    failures = 0
+    for url in urls:
+        found = 0
+        expected = None
+        title = ""
+        await _notify(progress, {"completed": 0, "total": None, "current_title": title})
+        log.info('Parsing "%s"', url)
         try:
-            stream = await self.get_stream_info(
-                media.media_id, media.is_library, None if fallback_codecs else webplayback, playback,
-            )
-            return stream, await self._get_song_decryption_key(stream, media.media_id)
-        except Exception:
-            for codec in fallback_codecs:
+            async for media in resolver.from_url(url):
+                found += 1
+                source = media.source
+                if found == 1 and source and source.kind == SelectionKind.PLAYLIST_TRACKS:
+                    expected = await _playlist_track_count(resolver.api, source.playlist, log)
                 try:
-                    stream = await self._get_web_stream_info(webplayback, codec)
-                    if stream:
-                        return stream, await self._get_song_decryption_key(stream, media.media_id)
+                    metadata = await media.get_metadata()
                 except Exception as error:
-                    self.log.debug("Web fallback %s unavailable for %s: %s", codec.value, media.media_id, error)
-            raise
-
-    async def _get_song_tags(
-        self, media: AppleMusicMedia, webplayback: dict | None, playback: dict | None,
-    ) -> MediaTags:
-        unsynced = media.lyrics.unsynced if media.lyrics else None
-        for source, payload in (("webplayback", webplayback), ("Wrapper", playback)):
-            try:
-                asset = _first_playback_song(payload)["assets"][0]["metadata"]
-                tags = await self.base.get_tags_from_asset_info(asset, unsynced, self.use_album_date)
-            except Exception as error:
-                self.log.debug("Could not extract tags from %s for %s: %s", source, media.media_id, error)
-            else:
-                if source == "Wrapper":
-                    self.log.warning("Localized metadata unavailable; using Wrapper metadata")
-                return tags
-
-        attrs = media.media_metadata.get("attributes", {})
-        release_date = attrs.get("releaseDate")
-        try:
-            date = self.base.parse_date(release_date) if release_date else None
-        except ValueError:
-            date = release_date
-        return MediaTags(
-            album=attrs.get("albumName"),
-            album_artist=attrs.get("albumArtistName") or attrs.get("artistName"),
-            artist=attrs.get("artistName"),
-            composer=attrs.get("composerName"),
-            copyright=attrs.get("copyright"),
-            date=date,
-            disc=attrs.get("discNumber") or 1,
-            disc_total=attrs.get("discCount"),
-            genre=(attrs.get("genreNames") or ["Unknown"])[0],
-            lyrics=unsynced,
-            media_type=MediaType.SONG,
-            rating={"explicit": MediaRating.EXPLICIT, "clean": MediaRating.CLEAN}.get(
-                attrs.get("contentRating"),
-            ),
-            title=attrs.get("name"),
-            title_id=int(media.media_id) if str(media.media_id).isdecimal() else None,
-            track=attrs.get("trackNumber") or 1,
-            track_total=attrs.get("trackCount"),
-            xid=attrs.get("isrc"),
-        )
-
-    async def get_media(self, media: AppleMusicMedia):
-        if not media.media_metadata:
-            api = self.base.apple_music_api
-            get_song = api.get_library_song if media.is_library else api.get_song
-            media.media_metadata = (await get_song(media.media_id))["data"][0]
-
-        if (media.media_metadata.get("attributes", {}).get("playParams") or {}).get("isLibrary"):
-            catalog = self.base.get_catalog_metadata_from_library(media.media_metadata)
-            if catalog:
-                media.media_id = catalog["id"]
-                media.is_library = False
-                media.media_metadata = catalog
-
-        yield media
-
-        if not self.skip_stream_info and not self.base.is_media_streamable(media.media_metadata):
-            raise GamdlInterfaceMediaNotStreamableError(media_id=media.media_id)
-
-        if media.playlist_metadata:
-            media.playlist_tags = self.base.get_playlist_tags(media.playlist_metadata, media.index)
-
-        async def fetch_cover():
-            if not self.skip_stream_info:
-                return await self.base.get_cover(media.media_metadata)
-            if self.save_cover:
-                try:
-                    cover = await self.base.get_cover(media.media_metadata)
-                    if cover and cover.file_extension:
-                        return cover
-                except Exception as error:
-                    self.log.debug("Cover unavailable for %s: %s", media.media_id, error)
-            # gamdl builds a cover path even when it will only save lyrics.
-            return Cover(file_extension=".jpg")
-
-        async def fetch_lyrics():
-            try:
-                return await self.get_lyrics(media.media_metadata)
-            except Exception as error:
-                self.log.debug("Lyrics unavailable for %s: %s", media.media_id, error)
-                if self.skip_stream_info:
-                    raise
-
-        async def fetch_webplayback():
-            try:
-                return await self.base.apple_music_api.get_webplayback(media.media_id, media.is_library)
-            except Exception as error:
-                self.log.debug("Webplayback unavailable for %s: %s", media.media_id, error)
-
-        async def fetch_wrapper_playback():
-            if self.base.wrapper_api and not media.is_library:
-                try:
-                    return await self.base.wrapper_api.get_playback(media.media_id)
-                except Exception as error:
-                    self.log.debug("Wrapper playback unavailable for %s: %s", media.media_id, error)
-
-        media.cover, media.lyrics, webplayback, playback = await asyncio.gather(
-            fetch_cover(),
-            fetch_lyrics(),
-            fetch_webplayback(),
-            fetch_wrapper_playback(),
-        )
-        media.tags = await self._get_song_tags(media, webplayback, playback)
-
-        if not self.skip_stream_info:
-            web_song = _first_playback_song(webplayback)
-            assets = web_song.get("assets")
-            # gamdl's stream helpers require these keys even when playback has
-            # enough information for tags. An unusable response permits fallback.
-            if not web_song.get("songId") or not isinstance(assets, list):
-                webplayback = None
-            else:
-                assets = [asset for asset in assets if isinstance(asset, dict) and asset.get("URL")]
-                if not media.is_library:
-                    assets = [asset for asset in assets if asset.get("flavor")]
-                webplayback = {"songList": [{**web_song, "assets": assets}]} if assets else None
-
-            media.stream_info, media.decryption_key = await self._resolve_song_stream(
-                media, webplayback, playback if _first_playback_song(playback) else None,
-            )
-
-        media.partial = False
-        yield media
-
-
-def _move_download_to_final_path(staged_path: str, final_path: str, overwrite: bool) -> None:
-    """Publish a finished file atomically, including across filesystems."""
-    staged = Path(staged_path)
-    final = Path(final_path)
-    if not staged.is_file() or staged.stat().st_size == 0:
-        raise RuntimeError(f"Download produced no complete file: {staged}")
-    final.parent.mkdir(parents=True, exist_ok=True)
-
-    def publish(source: Path) -> None:
-        with _PUBLICATION_LOCK:
-            if final.exists() and not overwrite:
-                raise GamdlDownloaderMediaFileExistsError(final_path)
-            os.replace(source, final)
-
-    try:
-        publish(staged)
-    except OSError as error:
-        if error.errno != errno.EXDEV:
-            raise
-        with tempfile.NamedTemporaryFile(dir=final.parent, delete=False) as target:
-            pending = Path(target.name)
-        try:
-            shutil.copy2(staged, pending)
-            publish(pending)
+                    failures += 1
+                    title = media.id
+                    log.error("Could not resolve track %s: %s", media.id, error)
+                else:
+                    title = metadata.get("attributes", {}).get("name") or media.id
+                    tracks.append((media, metadata, title))
+                await _notify(progress, {"completed": found, "total": expected, "current_title": title})
+        except Exception as error:
+            failures += 1
+            log.error('Failed to parse "%s": %s', url, error)
+        else:
+            if not found:
+                failures += 1
+                log.error('No downloadable tracks found for "%s"', url)
+            elif expected is not None and found < expected:
+                failures += 1
+                log.error("Incomplete playlist: loaded %d of %d tracks", found, expected)
+            final_total = max(found, expected or 0)
+            await _notify(progress, {"completed": found, "total": final_total, "current_title": title})
         finally:
-            pending.unlink(missing_ok=True)
+            await _notify(progress, None)
+    return tracks, failures
 
 
-# ── sync entry point ────────────────────────────────────
+def _catalog_tags(media, metadata):
+    attrs = metadata.get("attributes", {})
+    return Tags(
+        title=attrs.get("name") or media.id,
+        artist=attrs.get("artistName"),
+        album=attrs.get("albumName"),
+        album_artist=attrs.get("albumArtistName") or attrs.get("artistName"),
+        title_id=int(media.id) if media.id.isdecimal() else None,
+        track_number=attrs.get("trackNumber") or 1,
+        disc_number=attrs.get("discNumber") or 1,
+        disc_total=attrs.get("discCount"),
+        compilation=attrs.get("isCompilation"),
+    )
+
+
+class _LocalizedTagResolver(TagResolver):
+    async def get_tags(self, media, *, codec=None):
+        tags = await super().get_tags(media, codec=codec)
+        if not isinstance(media, Song):
+            return tags
+        attrs = (await media.get_metadata()).get("attributes", {})
+        return replace(
+            tags,
+            title=attrs.get("name") or tags.title,
+            artist=attrs.get("artistName") or tags.artist,
+            album=attrs.get("albumName") or tags.album,
+        )
+
+
+async def _playlist_destination(media, formatter, names):
+    playlist = await media.source.playlist.get_metadata()
+    tags = PlaylistTags(playlist.title, playlist.artist, playlist.id, media.source.index + 1)
+    path = formatter.get_playlist_path(tags)
+    if names is not None:
+        path = names.reserve(path, playlist.id)
+    return tags, path
+
+
 def download_urls(**kwargs) -> int:
     """Synchronous entry point for download_urls.
 
@@ -788,9 +300,7 @@ async def _download_urls_async(
     urls: list[str],
     cookies_path: Path | None = None,
     use_wrapper: bool = False,
-    wrapper_url: str = "http://127.0.0.1",
-    wrapper_decrypt_host: str = "127.0.0.1",
-    wrapper_decrypt_port: int = 10020,
+    wrapper_url: str = "http://127.0.0.1:8080",
     output_path: Path = Path("./Apple Music"),
     output_layout: OutputLayout = "artist_album",
     existing_library_path: Path | None = None,
@@ -798,7 +308,7 @@ async def _download_urls_async(
     wvd_path: Path | None = None,
     nm3u8dlre_path: str = "N_m3u8DL-RE",
     ffmpeg_path: str = "ffmpeg",
-    download_mode: DownloadMode = DownloadMode.YTDLP,
+    download_mode: DownloadMode = DownloadMode.NATIVE,
     codec_song: SongCodec = SongCodec.AAC_WEB,
     codec_music_video: MusicVideoCodec = MusicVideoCodec.H264,
     quality_post: UploadedVideoQuality = UploadedVideoQuality.BEST,
@@ -832,377 +342,214 @@ async def _download_urls_async(
     parse_progress_callback: ParseProgressCallback | None = None,
 ) -> int:
     log = _get_logger("amdl.core", log_level, log_callback)
-    _configure_gamdl_logging(log_level)
-    log.info("System: Python %s.%s.%s | Platform: %s | EventLoop: %s",
-             sys.version_info.major, sys.version_info.minor, sys.version_info.micro,
-             sys.platform, type(asyncio.get_running_loop()).__name__)
-
-    # ── PATH: Finder/Explorer launch has minimal env ────
-    for d in ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local/bin")]:
-        if d not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = f"{d}{os.pathsep}{os.environ.get('PATH', '')}"
-
-    # ── absolute paths ──────────────────────────────────
-    temp_path = temp_path.resolve()
-    output_path = output_path.resolve()
-    if cookies_path:
-        cookies_path = cookies_path.resolve()
-    if wvd_path:
-        wvd_path = wvd_path.resolve()
-
-    existing_library = None
-    if existing_library_path is not None and not synced_lyrics_only:
+    codec_song = SongCodec(codec_song)
+    library = None
+    if existing_library_path and not synced_lyrics_only:
         try:
-            library_path = existing_library_path.expanduser().resolve()
-            log.info("Scanning existing library: %s", library_path)
-            existing_library = await asyncio.to_thread(ExistingLibrary, library_path)
-        except (OSError, RuntimeError) as e:
-            log.error("Could not scan existing library: %s", e)
+            root = existing_library_path.expanduser().resolve()
+            if not root.is_dir():
+                raise OSError(f"Not a directory: {root}")
+            log.info("Scanning existing library: %s", root)
+            library = await asyncio.to_thread(ExistingLibrary, root)
+        except OSError as error:
+            log.error("Could not scan existing library: %s", error)
             return 1
 
-    # ── txt expansion ───────────────────────────────────
-    if read_urls_as_txt:
-        _u: list[str] = []
-        for u in urls:
-            p = Path(u)
-            _u.extend(p.read_text("utf-8").splitlines() if p.exists() else [u])
-        urls = _u
-
-    # ── deduplicate urls while preserving order ────────
-    seen_urls: set[str] = set()
-    deduped_urls: list[str] = []
-    for u in urls:
-        clean_u = u.strip()
-        if clean_u and clean_u not in seen_urls:
-            seen_urls.add(clean_u)
-            deduped_urls.append(clean_u)
-    urls = deduped_urls
-
-    exclude_list = [t.strip().lower() for t in (exclude_tags or "").split(",") if t.strip()]
-
-    # ── API client ──────────────────────────────────────
-    wrapper_api = None
-    try:
-        if use_wrapper:
-            wrapper_api = await WrapperApi.create(
-                base_url=wrapper_url,
-                decrypt_host=wrapper_decrypt_host,
-                decrypt_port=wrapper_decrypt_port,
-            )
-            api = await AppleMusicApi.create_from_wrapper(
-                wrapper_api=wrapper_api,
-                language=language,
-            )
-        else:
-            if cookies_path is None:
-                raise ValueError("cookies_path is required in cookies mode")
-            api = await AppleMusicApi.create_from_netscape_cookies(
-                str(cookies_path),
-                language=language,
-            )
-    except Exception as e:
-        log.critical(f"API init failed: {e}"); return 1
-
-    if not api.active_subscription:
-        log.critical("No active subscription"); return 1
-
-    # Apple's first playlist page can be capped at 100 even when a larger
-    # limit is requested. Ensure all pages are loaded before gamdl fans out.
-    _install_playlist_pagination(api, log)
-
-    # ── gamdl interface ─────────────────────────────────
-    log.info("Creating AppleMusicBaseInterface...")
-    base_iface = await AppleMusicBaseInterface.create(
-        apple_music_api=api, cover_format=cover_format, cover_size=cover_size,
-        wvd_path=str(wvd_path) if wvd_path else None,
-        wrapper_api=wrapper_api,
-    )
-    log.info("AppleMusicBaseInterface created, building AppleMusicInterface...")
-    song_priority = list(dict.fromkeys([
-        *_song_codec_priority(codec_song), SongCodec.AAC_WEB, SongCodec.AAC_HE_WEB,
-    ]))
-    mv_priority = list(dict.fromkeys([codec_music_video, MusicVideoCodec.H265, MusicVideoCodec.H264]))
-    no_synced_lyrics = no_synced_lyrics and not synced_lyrics_only
-    song_iface = _SongInterface(
-        base=base_iface,
-        synced_lyrics_format=synced_lyrics_format,
-        codec_priority=song_priority,
-        skip_stream_info=synced_lyrics_only,
-        no_synced_lyrics=no_synced_lyrics,
-        save_cover=save_cover,
-        language=language,
-        log=log,
-    )
-    iface = AppleMusicInterface(
-        song=song_iface,
-        music_video=AppleMusicMusicVideoInterface(base=base_iface, codec_priority=mv_priority),
-        uploaded_video=AppleMusicUploadedVideoInterface(base=base_iface, quality=quality_post),
-    )
-    log.info("AppleMusicInterface ready")
-
-    # ── gamdl downloader ────────────────────────────────
-    from amdl.dependency_manager import find_binary
-
-    _ff_path = find_binary("ffmpeg", ffmpeg_path) or ffmpeg_path
-    _nm_path = find_binary("N_m3u8DL-RE", nm3u8dlre_path) or nm3u8dlre_path
-
-    base_dl = AppleMusicBaseDownloader(
-        interface=iface, output_path=str(output_path), temp_path=str(temp_path),
-        nm3u8dlre_path=_nm_path, ffmpeg_path=_ff_path, download_mode=download_mode,
+    inputs = []
+    for url in urls:
+        if read_urls_as_txt and not url.startswith(("http://", "https://", "isrc:")):
+            path = Path(url).expanduser()
+            if path.is_file():
+                inputs.extend(path.read_text(encoding="utf-8-sig").splitlines())
+                continue
+        inputs.append(url)
+    urls = list(dict.fromkeys(url.strip() for url in inputs if url.strip()))
+    output_path = output_path.expanduser().resolve()
+    folder, _, name = template_file_playlist.rpartition("/")
+    formatter = OutputPathFormatter(
+        output_path,
         album_folder_template=template_folder_album,
         compilation_folder_template=template_folder_compilation,
         no_album_folder_template=template_folder_no_album,
-        playlist_folder_template=template_file_playlist,
+        playlist_folder_template=folder,
+        playlist_file_template=name,
         single_disc_file_template=template_file_single_disc,
         multi_disc_file_template=template_file_multi_disc,
         no_album_file_template=template_file_no_album,
-        playlist_file_template="{playlist_title}",
-        date_tag_template=template_date, exclude_tags=exclude_list,
-        **({"truncate": truncate} if truncate is not None else {}),
+        truncate=truncate or None,
     )
-    output_names = OutputNames.for_layout(base_dl, output_layout)
+    names = OutputNames.for_layout(formatter, output_layout)
+    formatter.per_track_covers = names is not None
+    lyrics_format = SyncedLyricsFormat(synced_lyrics_format)
+    excluded = [name.strip().lower() for name in (exclude_tags or "").split(",") if name.strip()]
+    if no_synced_lyrics and not synced_lyrics_only:
+        excluded.append("lyrics")
+    ffprobe = _resolve_ffprobe(ffmpeg_path)
 
-    # ── override download: run everything in threads, never via asyncio
-    # subprocess — Windows SelectorEventLoop (forced for httpx compat)
-    # raises NotImplementedError on create_subprocess_exec.
-    _use_nm3u8 = download_mode == DownloadMode.NM3U8DLRE
-
-    def _ytdlp_download_sync(stream_url: str, dl_path: str) -> None:
-        # Mirrors gamdl's _download_ytdlp_process, but in-process:
-        # avoids multiprocessing (broken under PyInstaller without
-        # freeze_support) and `sys.executable -m yt_dlp` (frozen exe
-        # would relaunch AMDL itself).
-        from yt_dlp import YoutubeDL
-        from yt_dlp.downloader.hls import HlsFD
-        from yt_dlp.downloader.http import HttpFD
-
-        with YoutubeDL(_ytdlp_options(log)) as ydl:
-            if stream_url.split("?")[0].endswith(".m3u8"):
-                success, _ = HlsFD(ydl, ydl.params).download(
-                    dl_path, {"url": stream_url, "ext": "mp4", "protocol": "m3u8"}
-                )
-                if not success:
-                    raise RuntimeError("yt-dlp HLS download failed")
-            else:
-                success, _ = HttpFD(ydl, ydl.params).download(dl_path, {"url": stream_url})
-                if not success:
-                    raise RuntimeError("yt-dlp HTTP download failed")
-
-    def _nm3u8_download_sync(stream_url: str, dl_path: str) -> None:
-        p = Path(dl_path)
-        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0  # type: ignore[attr-defined]
-        result = subprocess.run(
-            [
-                base_dl.full_nm3u8dlre_path or _nm_path,
-                stream_url,
-                "--binary-merge", "--no-log", "--log-level", "off",
-                "--ffmpeg-binary-path", base_dl.full_ffmpeg_path or _ff_path,
-                "--save-name", p.stem,
-                "--save-dir", str(p.parent),
-                "--tmp-dir", str(p.parent),
-            ],
-            capture_output=True, text=True, creationflags=creationflags,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"N_m3u8DL-RE failed ({result.returncode}): {(result.stderr or result.stdout or '')[:200]}"
-            )
-
-    async def _download(stream_url: str, dl_path: str) -> None:
-        path = Path(dl_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # HlsFD can report success for an existing file, even if it is empty.
-        path.unlink(missing_ok=True)
-        if _use_nm3u8 and stream_url.split("?")[0].endswith(".m3u8"):
-            await asyncio.to_thread(_nm3u8_download_sync, stream_url, dl_path)
-        else:
-            await asyncio.to_thread(_ytdlp_download_sync, stream_url, dl_path)
-        if not path.is_file() or path.stat().st_size == 0:
-            raise RuntimeError(f"Download produced no complete file: {dl_path}")
-
-    base_dl.download_stream = _download  # type: ignore[assignment]
-
-    log.info("Creating AppleMusicDownloader...")
-    dl = AppleMusicDownloader(
-        song=AppleMusicSongDownloader(base=base_dl),
-        music_video=AppleMusicMusicVideoDownloader(base=base_dl),
-        uploaded_video=AppleMusicUploadedVideoDownloader(base=base_dl),
-        overwrite=overwrite, save_cover=save_cover, save_playlist=save_playlist and not synced_lyrics_only,
-        no_synced_lyrics=no_synced_lyrics, synced_lyrics_only=synced_lyrics_only,
-    )
-    ffprobe = _resolve_ffprobe(base_dl.full_ffmpeg_path or _ff_path)
-
-    async def _final_processing(item):
-        # gamdl silently returns when staging failed to create a file.
-        if not item.staged_path:
-            raise RuntimeError("Download produced no staged path")
-        expected = _expected_duration_seconds(item.media.media_metadata)
-        await asyncio.to_thread(_validate_media_duration, item.staged_path, expected, ffprobe, log)
-        _move_download_to_final_path(item.staged_path, item.final_path, dl.overwrite)
-
-    dl._final_processing = _final_processing
-    log.info("AppleMusicDownloader ready, starting parse...")
-
-    # ── parse → download ────────────────────────────────
-    items: list = []
-    errors = 0
-    for url in urls:
-        log.info('Parsing "%s"', url)
+    async with AsyncExitStack() as stack:
+        wrapper = None
         try:
-            async for item in _parse_items_with_progress(dl, url, log, parse_progress_callback):
-                items.append(item)
-        except Exception as e:
-            errors += 1
-            log.error('Failed to parse "%s": %s', url, e, exc_info=not no_exceptions)
-        if parse_progress_callback:
-            result = parse_progress_callback(None)
-            if asyncio.iscoroutine(result):
-                await result
-
-    total = sum(
-        1 for item in items
-        if not item.media.error and not item.media.partial and item.final_path
-    )
-    completed = 0
-    library_skipped = 0
-    done_files: list[str] = []
-    seen_error_media: set[int] = set()
-    _normalize_playlist_tracks(items)
-
-    if progress_callback:
-        r = progress_callback(0, total)
-        if asyncio.iscoroutine(r):
-            await r
-
-    for item in items:
-        if item.media.error:
-            # gamdl yields partial and failed items sharing the same media object.
-            media_key = id(item.media)
-            if media_key in seen_error_media:
-                continue
-            seen_error_media.add(media_key)
-            errors += 1
-            m = item.media.media_metadata
-            n = m.get("attributes", {}).get("name", "?") if isinstance(m, dict) else "?"
-            log.error('Skip "%s": %s', n, item.media.error)
-            continue
-
-        if item.media.partial or not item.final_path:
-            continue
-
-        title = item.media.media_metadata.get("attributes", {}).get("name", "?") if isinstance(item.media.media_metadata, dict) else "?"
-        existing_file = existing_library.find(item.media) if existing_library else None
-        if output_names is not None:
-            try:
-                output_names.assign(
-                    item,
-                    save_playlist=save_playlist and not synced_lyrics_only,
-                    include_media=existing_file is None,
+            if use_wrapper:
+                client = await stack.enter_async_context(
+                    httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(620, connect=5))
                 )
-            except OSError as error:
-                errors += 1
-                log.error('Could not choose an output filename for "%s": %s', title, error)
-                continue
+                wrapper = await stack.enter_async_context(
+                    await WrapperApi.create(base_url=wrapper_url, client=client)
+                )
+                api = await AppleMusicApi.from_wrapper(wrapper, language=language)
+            else:
+                if cookies_path is None:
+                    raise ValueError("cookies_path is required in cookies mode")
+                api = await AppleMusicApi.from_cookies(
+                    str(cookies_path.expanduser().resolve()), language=language,
+                )
+            await stack.enter_async_context(api)
+        except Exception as error:
+            log.error("API init failed: %s", error)
+            return 1
 
-        if existing_file:
+        if not api.active_subscription:
+            log.error("No active subscription")
+            return 1
+
+        resolver = MediaResolver(api, auto_select=[
+            *DEFAULT_AUTO_SELECT, SelectionKind.ARTIST_ALL_ALBUMS,
+            SelectionKind.ARTIST_MUSIC_VIDEOS,
+        ])
+        downloader = _VerifiedDownloader(
+            drm=None if synced_lyrics_only else Drm.from_widevine(
+                api, device_path=str(wvd_path.expanduser().resolve()) if wvd_path else None,
+            ),
+            wrapper_api=wrapper,
+            tag_resolver=_LocalizedTagResolver(wrapper_api=wrapper),
+            path_formatter=formatter,
+            temp_path=temp_path.expanduser().resolve(),
+            ffprobe=ffprobe,
+            log=log,
+        )
+        tracks, errors = await _discover_tracks(resolver, urls, log=log, progress=parse_progress_callback)
+        if synced_lyrics_only:
+            tracks = [item for item in tracks if isinstance(item[0], Song)]
+        await _notify(progress_callback, 0, len(tracks))
+
+        completed = 0
+        done_files = []
+        for media, metadata, title in tracks:
+            is_song = isinstance(media, Song)
             try:
-                if save_playlist and item.playlist_file_path:
-                    write_existing_playlist_entry(
-                        Path(item.playlist_file_path), item.media.playlist_tags.track, existing_file,
-                    )
+                playlist_tags, playlist_path = (None, None)
+                if save_playlist and not synced_lyrics_only and media.source and media.source.playlist:
+                    playlist_tags, playlist_path = await _playlist_destination(media, formatter, names)
+
+                tags = _catalog_tags(media, metadata)
+                if not synced_lyrics_only:
+                    # Keep playback metadata (e.g. compilation and album artist)
+                    # while honoring the requested localization for filenames.
+                    try:
+                        tags = await downloader.tag_resolver.get_tags(media)
+                    except Exception as error:
+                        log.debug("Playback tags unavailable for %s: %s", media.id, error)
+                existing = library.find(media, metadata, tags) if library else None
+                if existing:
+                    if playlist_path:
+                        await asyncio.to_thread(
+                            write_existing_playlist_entry, playlist_path, playlist_tags, existing,
+                        )
+                    log.info('Skipped "%s": already in existing library (%s)', title, existing)
+                else:
+                    extension = ".m4a" if is_song else ".m4v"
+                    if is_song and not synced_lyrics_only and await media.is_uploaded():
+                        _, extension = await media.get_uploaded_stream()
+                    path = formatter.get_media_path(media, tags, extension=extension, playlist=playlist_tags)
+                    if names is not None:
+                        path = names.reserve(path, f"{media.type}:{media.id}")
+                    elif not is_song:
+                        path = await asyncio.to_thread(formatter.resolve_video_path, path, media)
+
+                    if synced_lyrics_only:
+                        lyrics = await media.get_lyrics(
+                            language=language,
+                            syllable=lyrics_format.value.startswith("enhanced-"),
+                        )
+                        if not lyrics or not lyrics.is_synced:
+                            raise RuntimeError("No synced lyrics available")
+                        await asyncio.to_thread(
+                            publish_bytes, lyrics.render(lyrics_format).encode("utf-8"),
+                            path.with_suffix(lyrics_format.extension),
+                            overwrite="replace" if overwrite else "skip",
+                        )
+                    else:
+                        replace_file = overwrite
+                        if not overwrite and path.is_file():
+                            try:
+                                await asyncio.to_thread(
+                                    _validate_media_duration, path, _expected_duration_seconds(metadata),
+                                    ffprobe, log, remove_invalid=False,
+                                )
+                            except _IncompleteMediaError:
+                                replace_file = True
+                                log.warning('Replacing incomplete "%s" after a successful download', title)
+
+                        options = {}
+                        if is_song:
+                            fallbacks = [SongCodec.AAC] if codec_song == SongCodec.ALAC else []
+                            options["codec_priority"] = list(dict.fromkeys([
+                                codec_song, *fallbacks, SongCodec.AAC_WEB, SongCodec.AAC_HE_WEB,
+                            ]))
+                        elif isinstance(media, MusicVideo):
+                            options["codec_priority"] = list(dict.fromkeys([
+                                MusicVideoCodec(codec_music_video), MusicVideoCodec.H265, MusicVideoCodec.H264,
+                            ]))
+                        elif quality_post not in {UploadedVideoQuality.BEST, UploadedVideoQuality.ASK}:
+                            options["quality"] = quality_post.value
+                        log.info('Downloading "%s"', title)
+                        for attempt in range(3):
+                            try:
+                                result = await downloader.download(
+                                    media, path, overwrite=replace_file,
+                                    exclude_tags=excluded, save_cover=save_cover,
+                                    cover_format=cover_format, embedded_cover_size=cover_size,
+                                    file_cover_size=cover_size,
+                                    save_lyrics=is_song and not no_synced_lyrics,
+                                    lyrics_file_format=lyrics_format, date_tag_template=template_date,
+                                    **options,
+                                )
+                                break
+                            except Exception:
+                                if attempt == 2:
+                                    raise
+                                log.warning('Retrying "%s" (attempt %d/3)', title, attempt + 2)
+                                await asyncio.sleep(1.5)
+                        if playlist_path:
+                            await asyncio.to_thread(
+                                write_existing_playlist_entry, playlist_path, playlist_tags, result.path,
+                            )
+                        if result.status != MediaStatus.SKIPPED:
+                            done_files.append(result.path)
+                        if codec_song == SongCodec.ALAC and isinstance(result.codec, SongCodec):
+                            if not result.codec.value.startswith("alac"):
+                                log.warning('ALAC unavailable for "%s"; fell back to %s', title, result.codec.value)
             except Exception as error:
                 errors += 1
                 log.error('Failed "%s": %s', title, error, exc_info=not no_exceptions)
                 continue
-            library_skipped += 1
-            log.info('Skipped "%s": already in existing library (%s)', title, existing_file)
-        else:
-            replace_incomplete = False
-            if not overwrite and not synced_lyrics_only and Path(item.final_path).is_file():
-                expected = _expected_duration_seconds(item.media.media_metadata)
-                try:
-                    await asyncio.to_thread(
-                        _validate_media_duration, item.final_path, expected, ffprobe, log,
-                        remove_invalid=False,
-                    )
-                except _IncompleteMediaError as error:
-                    replace_incomplete = True
-                    log.warning('Replacing incomplete "%s" after a successful download: %s', title, error)
-                except RuntimeError as error:
-                    errors += 1
-                    log.error('Existing "%s" cannot be verified: %s', title, error)
-                    continue
-            actual_codec = getattr(
-                getattr(getattr(item.media, "stream_info", None), "audio_track", None),
-                "codec",
-                None,
-            )
-            if codec_song == SongCodec.ALAC and actual_codec and not _is_alac_codec(actual_codec):
-                log.warning(
-                    'WARNING: ALAC unavailable for "%s"; falling back to AAC (%s)',
-                    title,
-                    actual_codec,
-                )
+            completed += 1
+            await _notify(progress_callback, completed, len(tracks))
 
-            log.info('Downloading "%s"', title)
-            max_attempts = 3
-            download_succeeded = False
-            for attempt in range(1, max_attempts + 1):
-                try:
-                    if replace_incomplete:
-                        dl.overwrite = True
-                    try:
-                        await dl.download(item)
-                    finally:
-                        if replace_incomplete:
-                            dl.overwrite = overwrite
-                except GamdlDownloaderSyncedLyricsOnlyError:
-                    lyrics_path = Path(item.synced_lyrics_path) if item.synced_lyrics_path else None
-                    if not lyrics_path or not lyrics_path.is_file() or lyrics_path.stat().st_size == 0:
-                        errors += 1
-                        log.error('No synced lyrics available for "%s"', title)
-                        break
-                    log.info('Synced lyrics saved for "%s"', title)
-                except GamdlDownloaderMediaFileExistsError:
-                    log.info('Skipped "%s": exists', title)
-                except Exception as error:
-                    if attempt < max_attempts:
-                        log.warning(
-                            'Retrying "%s" (attempt %d/%d) after error: %s',
-                            title, attempt, max_attempts, error,
-                        )
-                        await asyncio.sleep(1.5)
-                        continue
-                    errors += 1
-                    log.error('Failed "%s": %s\n%s', title, error, traceback.format_exc())
-                    break
-                else:
-                    done_files.append(str(item.final_path))
-                download_succeeded = True
-                break
-            if not download_succeeded:
-                continue
-
-        completed += 1
-        if progress_callback:
-            r = progress_callback(completed, total)
-            if asyncio.iscoroutine(r):
-                await r
-
-    # ── format conversion ───────────────────────────────
-    effective_audio_format = None if codec_song == SongCodec.ALAC else audio_format
-    if (effective_audio_format or video_format) and done_files and not synced_lyrics_only:
-        try:
+        effective_audio_format = None if codec_song.value.startswith("alac") else audio_format
+        if done_files and (effective_audio_format or video_format):
             from amdl.converter import convert_file_list, resolve_ffmpeg_executable
-            exe = resolve_ffmpeg_executable(ffmpeg_path)
-            if exe:
-                log.info("Converting…")
-                convert_file_list([Path(p) for p in done_files], effective_audio_format, video_format, exe,
-                                  log_callback or (lambda m: None))
-        except Exception as e:
-            log.error("Conversion failed: %s", e, exc_info=not no_exceptions)
 
-    if existing_library is not None:
-        log.info("Skipped %d song(s) already in the existing library", library_skipped)
+            try:
+                executable = resolve_ffmpeg_executable(ffmpeg_path)
+                if executable:
+                    await asyncio.to_thread(
+                        convert_file_list, done_files, effective_audio_format, video_format,
+                        executable, log_callback or (lambda message: None),
+                    )
+            except Exception as error:
+                log.error("Conversion failed: %s", error, exc_info=not no_exceptions)
+                errors += 1
+
     log.info("Done (%d error(s))", errors)
     return errors

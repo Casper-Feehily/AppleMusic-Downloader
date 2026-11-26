@@ -20,8 +20,10 @@ if sys.platform == "win32":
     os.environ.setdefault("ANYIO_BACKEND", "asyncio")
 
 import httpx
-from gamdl.api.wrapper import TARGET_WRAPPER_API_VERSION
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from gamdl.api import GamdlApiResponseError, WrapperApi
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
@@ -113,14 +115,16 @@ app.add_middleware(
 
 
 _LOCAL_WRAPPER_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_LEGACY_WRAPPER_URL = "http://127.0.0.1"
+_DEFAULT_WRAPPER_URL = "http://127.0.0.1:8080"
+_WRAPPER_CHALLENGE_PATH = "/session/challenge"
+_WRAPPER_SESSION_STATES = ("authenticated", "logged_out", "expired")
+_ALAC_CODECS = (SongCodec.ALAC, SongCodec.ALAC_LOSSLESS, SongCodec.ALAC_HIRES)
 _SECRET_SETTING_KEYS = {"apple_id", "username", "password", "code", "two_factor_code"}
 
 
-def _local_wrapper_host(value: str) -> str:
-    host = value.strip().lower().strip("[]")
-    if host not in _LOCAL_WRAPPER_HOSTS:
-        raise ValueError("Wrapper host must be localhost, 127.0.0.1, or ::1")
-    return host
+def _migrate_wrapper_url(value: str) -> str:
+    return _DEFAULT_WRAPPER_URL if value.strip().rstrip("/") == _LEGACY_WRAPPER_URL else value
 
 
 def _local_wrapper_url(value: str) -> str:
@@ -133,15 +137,15 @@ def _local_wrapper_url(value: str) -> str:
     if (
         parsed.scheme != "http"
         or parsed.hostname not in _LOCAL_WRAPPER_HOSTS
-        or parsed.username
-        or parsed.password
+        or parsed.username is not None
+        or parsed.password is not None
         or parsed.query
         or parsed.fragment
         or parsed.path not in ("", "/")
         or (port is not None and not 1 <= port <= 65535)
     ):
         raise ValueError("Wrapper URL must be a local HTTP URL without a path")
-    return raw.rstrip("/")
+    return _migrate_wrapper_url(raw.rstrip("/"))
 
 
 async def _wrapper_request(
@@ -153,49 +157,71 @@ async def _wrapper_request(
 ) -> httpx.Response:
     try:
         # Loopback Wrapper requests must not inherit external proxies or CA settings.
+        # Wrapper gives each interactive authentication step up to 610 seconds.
+        timeout = 620.0 if method == "POST" and path in ("/session/login", _WRAPPER_CHALLENGE_PATH) else 30.0
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(30.0, connect=5.0), trust_env=False,
+            timeout=httpx.Timeout(timeout, connect=5.0), trust_env=False,
         ) as client:
             return await client.request(method, f"{wrapper_url}{path}", json=payload)
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=503, detail="Wrapper is not reachable") from exc
 
 
-def _wrapper_status(me: dict) -> dict:
-    auth = me.get("auth") if isinstance(me.get("auth"), dict) else {}
-    runtime = me.get("runtime") if isinstance(me.get("runtime"), dict) else {}
-    auth_state = auth.get("state", "unknown")
+def _wrapper_json(response: httpx.Response) -> dict:
+    try:
+        body = response.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _wrapper_error_code(body: dict) -> str | None:
+    error = body.get("error")
+    if isinstance(error, dict) and isinstance(error.get("code"), str):
+        return error["code"]
+    return None
+
+
+def _wrapper_challenge_id(response: httpx.Response, body: dict) -> str | None:
+    challenge_id = body.get("challenge_id")
+    if (
+        response.status_code == 202
+        and body.get("status") == "challenge"
+        and body.get("kind") == "two_factor"
+        and isinstance(challenge_id, str)
+        and 0 < len(challenge_id) <= 64
+    ):
+        return challenge_id
+    return None
+
+
+def _wrapper_status(version: str, *, compatible: bool, auth_state: str = "unknown") -> dict:
+    authenticated = auth_state == "authenticated"
     return {
         "reachable": True,
-        "version": me.get("version"),
-        "compatible": me.get("version") == TARGET_WRAPPER_API_VERSION,
-        "authenticated": auth_state == "authenticated",
+        "version": version if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) else None,
+        "compatible": compatible,
+        "authenticated": authenticated,
         "auth_state": auth_state,
-        "playback_ready": bool(runtime.get("playback_ready")),
+        # V2 readiness comes from a compatible profile and authenticated session.
+        "playback_ready": compatible and authenticated,
     }
 
 
-def _wrapper_login_error(response: httpx.Response, message: str) -> dict:
-    """Only expose fixed diagnostics, never native error text or account data."""
+def _wrapper_auth_error(response: httpx.Response, body: dict, message: str) -> HTTPException:
+    """Translate the public Wrapper error codes used by the auth UI."""
     detail = {"message": message}
-    try:
-        auth = response.json()
-    except ValueError:
-        return detail
-    if not isinstance(auth, dict):
-        return detail
-    state = auth.get("state")
-    if isinstance(state, str) and state in (
-        "logged_out", "in_progress", "awaiting_2fa", "authenticated", "failed",
-    ):
-        detail["auth_state"] = state
-    code = auth.get("error_code")
-    # Reject old ABI pointer fragments, booleans and user-controlled strings.
-    if type(code) is int and 0 <= code <= 65535:
-        detail["error_code"] = code
-        if code == 8:
-            detail["hint"] = "check_apple_network"
-    return detail
+    status = 503 if response.status_code == 503 else 502
+    code = _wrapper_error_code(body)
+    if code == "authentication_failed":
+        status = 401
+        detail.update(reason="authentication_failed", auth_state="failed")
+    elif code == "worker_busy":
+        detail["reason"] = "worker_busy"
+    elif code in ("no_pending_challenge", "invalid_challenge", "challenge_expired"):
+        status = 409
+        detail["reason"] = "challenge_expired"
+    return HTTPException(status_code=status, detail=detail)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -206,17 +232,14 @@ class DownloadRequest(BaseModel):
     urls: list[str] = Field(..., min_length=1)
     cookies_path: str | None = Field(default=None)
     use_wrapper: bool = Field(default=False)
-    wrapper_url: str = Field(default="http://127.0.0.1")
-    wrapper_decrypt_host: str = Field(default="127.0.0.1")
-    wrapper_decrypt_port: int = Field(default=10020, ge=1, le=65535)
+    wrapper_url: str = Field(default=_DEFAULT_WRAPPER_URL)
     output_path: str = Field(default="./Apple Music")
     output_layout: OutputLayout = "artist_album"
     existing_library_path: str | None = Field(default=None)
     temp_path: str = Field(default="./temp")
     wvd_path: str | None = Field(default=None)
-    nm3u8dlre_path: str = Field(default="N_m3u8DL-RE")
     ffmpeg_path: str = Field(default="ffmpeg")
-    download_mode: DownloadMode = Field(default=DownloadMode.YTDLP)
+    download_mode: DownloadMode = Field(default=DownloadMode.NATIVE)
     codec_song: SongCodec = Field(default=SongCodec.AAC_WEB)
     codec_music_video: MusicVideoCodec = Field(default=MusicVideoCodec.H264)
     quality_post: UploadedVideoQuality = Field(default=UploadedVideoQuality.BEST)
@@ -250,18 +273,23 @@ class DownloadRequest(BaseModel):
     def _validate_wrapper_url(cls, v: str) -> str:
         return _local_wrapper_url(v)
 
-    @field_validator("wrapper_decrypt_host")
+    @field_validator("cover_format", mode="before")
     @classmethod
-    def _validate_wrapper_decrypt_host(cls, v: str) -> str:
-        return _local_wrapper_host(v)
+    def _migrate_cover_format(cls, value):
+        return CoverFormat.JPG if value == "raw" else value
+
+    @field_validator("download_mode")
+    @classmethod
+    def _use_native_download_mode(cls, value: DownloadMode) -> DownloadMode:
+        return DownloadMode.NATIVE
 
     @model_validator(mode="after")
     def _validate_auth_mode(self):
         if self.use_wrapper:
-            if self.codec_song == SongCodec.ALAC:
+            if self.codec_song in _ALAC_CODECS:
                 self.audio_format = None
             return self
-        if self.codec_song == SongCodec.ALAC:
+        if self.codec_song in _ALAC_CODECS:
             raise ValueError("ALAC requires wrapper mode")
         if not self.cookies_path or not self.cookies_path.strip():
             raise ValueError("cookies_path must not be empty in cookies mode")
@@ -318,7 +346,7 @@ class DependencyCheckResponse(BaseModel):
 
 
 class WrapperConnection(BaseModel):
-    wrapper_url: str = Field(default="http://127.0.0.1")
+    wrapper_url: str = Field(default=_DEFAULT_WRAPPER_URL)
 
     @field_validator("wrapper_url")
     @classmethod
@@ -345,10 +373,18 @@ class WrapperTwoFactorRequest(WrapperConnection):
     @model_validator(mode="after")
     def _validate_code(self):
         code = self.code.get_secret_value().strip()
-        if len(code) != 6 or not code.isdigit():
+        if re.fullmatch(r"[0-9]{6}", code) is None:
             raise ValueError("2FA code must contain exactly 6 digits")
         self.code = SecretStr(code)
         return self
+
+
+@app.exception_handler(RequestValidationError)
+async def _handle_request_validation_error(request: Request, error: RequestValidationError):
+    if request.scope.get("endpoint") in (wrapper_login, wrapper_login_2fa):
+        detail = [{key: item[key] for key in ("type", "loc", "msg")} for item in error.errors()]
+        return JSONResponse(status_code=422, content={"detail": detail})
+    return await request_validation_exception_handler(request, error)
 
 
 class WrapperSetupRequest(BaseModel):
@@ -412,7 +448,7 @@ def _find_executable(name: str, custom_path: str | None = None) -> DependencyChe
         resolved = Path(found_path).resolve()
         try:
             result = subprocess.run(
-                [str(resolved), "-version"] if name in ("ffmpeg", "MP4Box") else [str(resolved), "--version"],
+                [str(resolved), "-version"],
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -439,13 +475,29 @@ def _find_executable(name: str, custom_path: str | None = None) -> DependencyChe
 async def health_check():
     return HealthResponse()
 
+
+def _migrate_settings(settings: dict) -> None:
+    wrapper_url = settings.get("wrapper_url")
+    if isinstance(wrapper_url, str):
+        settings["wrapper_url"] = _migrate_wrapper_url(wrapper_url)
+    settings.pop("wrapper_decrypt_host", None)
+    settings.pop("wrapper_decrypt_port", None)
+    settings.pop("mp4box_path", None)
+    settings.pop("nm3u8dlre_path", None)
+    if settings.get("cover_format") == "raw":
+        settings["cover_format"] = CoverFormat.JPG.value
+    if settings.get("download_mode") in (DownloadMode.YTDLP, DownloadMode.NM3U8DLRE):
+        settings["download_mode"] = DownloadMode.NATIVE.value
+    if settings.get("audio_format") == "alac" or settings.get("codec_song") in _ALAC_CODECS:
+        settings["audio_format"] = ""
+
+
 @app.get("/api/settings", tags=["system"])
 async def get_settings():
     if SETTINGS_FILE.exists():
         try:
             settings = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-            if settings.get("audio_format") == "alac" or settings.get("codec_song") == "alac":
-                settings["audio_format"] = ""
+            _migrate_settings(settings)
             return JSONResponse(content=settings)
         except Exception:
             pass
@@ -461,8 +513,6 @@ async def save_settings(payload: dict):
     }
     if secret_keys:
         raise HTTPException(status_code=422, detail="Credentials must not be stored in settings")
-    if payload.get("audio_format") == "alac":
-        payload["audio_format"] = ""
     # 读取已有设置，做合并而非覆盖
     existing: dict = {}
     if SETTINGS_FILE.exists():
@@ -471,8 +521,7 @@ async def save_settings(payload: dict):
         except Exception:
             pass
     existing.update(payload)
-    if existing.get("codec_song") == "alac":
-        existing["audio_format"] = ""
+    _migrate_settings(existing)
     SETTINGS_FILE.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
     return JSONResponse(content={"status": "ok"})
 
@@ -485,7 +534,7 @@ async def get_api_info():
         supported_codecs_song=[{"value": c.value, "label": c.name} for c in SongCodec],
         supported_codecs_music_video=[{"value": c.value, "label": c.name} for c in MusicVideoCodec],
         supported_cover_formats=[{"value": c.value, "label": c.name} for c in CoverFormat],
-        supported_download_modes=[{"value": c.value, "label": c.name} for c in DownloadMode],
+        supported_download_modes=[{"value": DownloadMode.NATIVE.value, "label": DownloadMode.NATIVE.name}],
         supported_audio_conversion_formats=["mp3", "flac", "wav", "aac", "m4a", "ogg"],
         supported_video_conversion_formats=["mp4", "mov", "mkv", "avi", "webm"],
     )
@@ -548,23 +597,18 @@ async def check_update(force: bool = False):
 
 
 @app.get("/api/dependencies", response_model=DependencyCheckResponse, tags=["system"])
-async def check_dependencies(ffmpeg_path: str = "", nm3u8dlre_path: str = "", mp4box_path: str = ""):
-    deps = [
-        _find_executable("ffmpeg", ffmpeg_path or None),
-        _find_executable("MP4Box", mp4box_path or None),
-        _find_executable("N_m3u8DL-RE", nm3u8dlre_path or None),
-    ]
-    return DependencyCheckResponse(all_ok=all(d.found for d in deps), dependencies=deps)
+async def check_dependencies(ffmpeg_path: str = ""):
+    ffmpeg = _find_executable("ffmpeg", ffmpeg_path or None)
+    return DependencyCheckResponse(all_ok=ffmpeg.found, dependencies=[ffmpeg])
 
 
 @app.get("/api/dependencies/download-progress", tags=["system"])
 async def dep_download_progress():
     """Get the progress of auto-downloading missing dependencies."""
+    if find_binary("ffmpeg"):
+        return {"dependencies": {"ffmpeg": {"status": "ok", "progress": 100, "error": ""}}}
     progress = get_progress()
-    for name in ("ffmpeg", "MP4Box", "N_m3u8DL-RE"):
-        if find_binary(name):
-            progress[name] = {"status": "ok", "progress": 100, "error": ""}
-    return {"dependencies": progress}
+    return {"dependencies": {"ffmpeg": progress["ffmpeg"]} if "ffmpeg" in progress else {}}
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -573,45 +617,49 @@ async def dep_download_progress():
 
 @app.get("/api/wrapper/status", tags=["wrapper"])
 async def wrapper_status(
-    wrapper_url: str = Query(default="http://127.0.0.1"),
+    wrapper_url: str = Query(default=_DEFAULT_WRAPPER_URL),
 ):
     try:
         wrapper_url = _local_wrapper_url(wrapper_url)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    response = await _wrapper_request("GET", wrapper_url, "/me")
-    try:
-        me = response.json()
-    except ValueError:
-        me = None
-
-    if (
-        response.status_code == 503
-        and isinstance(me, dict)
-        and me.get("error") == "worker_unavailable"
-    ):
-        raise HTTPException(
-            status_code=503,
-            detail="Wrapper HTTP is running, but its Apple Music worker is unavailable. "
-            "Run docker compose logs --tail=100 wrapper in the wrapper-v2 directory.",
-        )
+    response = await _wrapper_request("GET", wrapper_url, "/info")
     if not response.is_success:
         raise HTTPException(
             status_code=502,
-            detail=f"Wrapper /me returned HTTP {response.status_code}. "
+            detail=f"Wrapper /info returned HTTP {response.status_code}. "
             "Check the configured HTTP port and /health at the same address.",
         )
-    if (
-        not isinstance(me, dict)
-        or not isinstance(me.get("version"), str)
-        or not isinstance(me.get("auth"), dict)
-    ):
+    info = _wrapper_json(response)
+    version = info.get("version")
+    if not isinstance(version, str):
         raise HTTPException(
             status_code=502,
-            detail="Invalid Wrapper /me response. Check the configured HTTP port "
+            detail="Invalid Wrapper /info response. Check the configured HTTP port "
             "and /health at the same address.",
         )
-    return _wrapper_status(me)
+    try:
+        WrapperApi.validate_info(info)
+    except GamdlApiResponseError:
+        return _wrapper_status(version, compatible=False)
+
+    response = await _wrapper_request("GET", wrapper_url, "/session")
+    session = _wrapper_json(response)
+    if response.status_code == 503:
+        if _wrapper_error_code(session) == "worker_busy":
+            challenge = await _wrapper_request("GET", wrapper_url, _WRAPPER_CHALLENGE_PATH)
+            if _wrapper_challenge_id(challenge, _wrapper_json(challenge)):
+                return _wrapper_status(version, compatible=True, auth_state="awaiting_2fa")
+            raise HTTPException(status_code=503, detail="Wrapper's Apple Music worker is busy. Try again shortly.")
+        raise HTTPException(
+            status_code=503,
+            detail="Wrapper HTTP is running, but its Apple Music worker is unavailable. "
+            "Check the Wrapper container logs.",
+        )
+    state = session.get("state")
+    if response.status_code != 200 or state not in _WRAPPER_SESSION_STATES:
+        raise HTTPException(status_code=502, detail="Invalid Wrapper /session response.")
+    return _wrapper_status(version, compatible=True, auth_state=state)
 
 
 @app.get("/api/wrapper/setup/status", tags=["wrapper"])
@@ -636,47 +684,52 @@ async def wrapper_login(request: WrapperLoginRequest):
     response = await _wrapper_request(
         "POST",
         request.wrapper_url,
-        "/login",
+        "/session/login",
         payload={
             "username": request.apple_id.strip(),
             "password": request.password.get_secret_value(),
         },
     )
-    if response.status_code == 200:
+    return _wrapper_login_result(response, "Wrapper login failed")
+
+
+def _wrapper_login_result(response: httpx.Response, error_message: str):
+    body = _wrapper_json(response)
+    if response.status_code == 200 and body.get("state") == "authenticated":
         return {"state": "authenticated"}
-    if response.status_code == 202:
+    if _wrapper_challenge_id(response, body):
         return JSONResponse(status_code=202, content={"state": "requires_2fa"})
-    if response.status_code == 401:
-        raise HTTPException(status_code=401, detail=_wrapper_login_error(response, "Wrapper login failed"))
-    raise HTTPException(status_code=502, detail="Wrapper returned an error")
+    raise _wrapper_auth_error(response, body, error_message)
 
 
 @app.post("/api/wrapper/login/2fa", tags=["wrapper"])
 async def wrapper_login_2fa(request: WrapperTwoFactorRequest):
+    challenge = await _wrapper_request("GET", request.wrapper_url, _WRAPPER_CHALLENGE_PATH)
+    body = _wrapper_json(challenge)
+    challenge_id = _wrapper_challenge_id(challenge, body)
+    if challenge_id is None:
+        raise _wrapper_auth_error(challenge, body, "Wrapper 2FA login failed")
     response = await _wrapper_request(
         "POST",
         request.wrapper_url,
-        "/login/2fa",
-        payload={"code": request.code.get_secret_value()},
+        _WRAPPER_CHALLENGE_PATH,
+        payload={"challenge_id": challenge_id, "code": request.code.get_secret_value()},
     )
-    if response.is_success:
-        return {"state": "authenticated"}
-    if response.status_code == 401:
-        raise HTTPException(status_code=401, detail=_wrapper_login_error(response, "Wrapper 2FA login failed"))
-    raise HTTPException(status_code=502, detail="Wrapper returned an error")
+    return _wrapper_login_result(response, "Wrapper 2FA login failed")
 
 
 @app.delete("/api/wrapper/login", tags=["wrapper"])
 async def wrapper_logout(
-    wrapper_url: str = Query(default="http://127.0.0.1"),
+    wrapper_url: str = Query(default=_DEFAULT_WRAPPER_URL),
 ):
     try:
         wrapper_url = _local_wrapper_url(wrapper_url)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    response = await _wrapper_request("DELETE", wrapper_url, "/login")
-    if response.is_error:
-        raise HTTPException(status_code=502, detail="Wrapper returned an error")
+    response = await _wrapper_request("POST", wrapper_url, "/session/close")
+    body = _wrapper_json(response)
+    if response.status_code != 200 or body.get("state") != "closed":
+        raise _wrapper_auth_error(response, body, "Wrapper logout failed")
     return {"state": "logged_out"}
 
 

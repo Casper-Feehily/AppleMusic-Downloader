@@ -36,62 +36,6 @@ export default function HowToInstallDependencies({ onBack }: { onBack: () => voi
         },
       ],
     },
-    {
-      name: t("install.mp4box"),
-      desc: t("install.mp4box.desc"),
-      platforms: [
-        {
-          os: t("install.mp4box.win"),
-          steps: [
-            t("install.mp4box.win.step1"),
-            t("install.mp4box.win.step2"),
-          ],
-        },
-        {
-          os: t("install.mp4box.mac"),
-          steps: [
-            t("install.mp4box.mac.step1"),
-            t("install.mp4box.mac.step2"),
-          ],
-        },
-        {
-          os: t("install.mp4box.linux"),
-          steps: [
-            t("install.mp4box.linux.step1"),
-            t("install.mp4box.linux.step2"),
-          ],
-        },
-      ],
-    },
-    {
-      name: t("install.nm3u8dlre"),
-      desc: t("install.nm3u8dlre.desc"),
-      platforms: [
-        {
-          os: t("install.nm3u8dlre.win"),
-          steps: [
-            t("install.nm3u8dlre.win.step1"),
-            t("install.nm3u8dlre.win.step2"),
-          ],
-        },
-        {
-          os: t("install.nm3u8dlre.mac"),
-          steps: [
-            t("install.nm3u8dlre.mac.step1"),
-            t("install.nm3u8dlre.mac.step2"),
-            t("install.nm3u8dlre.mac.step3"),
-          ],
-        },
-        {
-          os: t("install.nm3u8dlre.linux"),
-          steps: [
-            t("install.nm3u8dlre.linux.step1"),
-            t("install.nm3u8dlre.linux.step2"),
-            t("install.nm3u8dlre.linux.step3"),
-          ],
-        },
-      ],
-    },
   ];
 
   return (

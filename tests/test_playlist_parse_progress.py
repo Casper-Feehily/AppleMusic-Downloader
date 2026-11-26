@@ -1,82 +1,65 @@
 from __future__ import annotations
 
-import asyncio
 import logging
-import sys
 import unittest
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from gamdl.cli import cli as gamdl_cli
-from gamdl.downloader import AppleMusicDownloader
-from gamdl.downloader.types import DownloadItem
-from gamdl.interface import AppleMusicInterface
-from structlog.testing import capture_logs
+from gamdl.api import AppleMusicApi
+from gamdl.media import MediaResolver, Song
 
-from amdl import cli, core_downloader, server, task_manager
+from amdl import core_downloader, server, task_manager
 from amdl.task_manager import DownloadTask, TaskManager, TaskStatus
 
 PLAYLIST_URL = "https://music.apple.com/us/playlist/test/pl.1234567890abcdef1234567890abcdef"
 
 
-def playlist_downloader() -> AppleMusicDownloader:
-    repeated = {"id": "123", "type": "songs", "attributes": {"name": "Repeat"}}
-    unavailable = {"id": "456", "type": "songs", "attributes": {"name": "Unavailable"}}
-
-    async def get_playlist(media_id):
-        return {"data": [{
-            "type": "playlists",
-            "relationships": {"tracks": {"data": [repeated], "next": "/next"}},
-        }]}
-
-    async def get_extended_api_data(next_uri, href_uri):
-        return {"data": [repeated, unavailable]}
-
-    async def get_media(media):
-        yield media
-        if media.media_id == "456":
-            raise ValueError("Unavailable")
-        media.partial = False
-        yield media
-
-    async def get_download_item(media):
-        return DownloadItem(media)
-
-    base = SimpleNamespace(apple_music_api=SimpleNamespace(
-        get_playlist=get_playlist, get_extended_api_data=get_extended_api_data,
-    ))
-    song = SimpleNamespace(base=base, get_media=get_media)
-    base.interface = AppleMusicInterface(song, None, None)
-    song_downloader = SimpleNamespace(base=base, get_download_item=get_download_item)
-    return AppleMusicDownloader(song_downloader, None, None)
-
-
 class PlaylistParseTests(unittest.IsolatedAsyncioTestCase):
     async def test_counts_paginated_entries_including_repeats_and_unavailable_tracks(self):
+        repeated = {"id": "123", "type": "songs", "attributes": {"name": "Repeat"}}
+        unavailable = {"id": "456", "type": "songs", "attributes": {"name": "Unavailable"}}
+        endpoint = "/v1/catalog/us/playlists/" + PLAYLIST_URL.rsplit("/", 1)[-1]
+        first_path = f"{endpoint}/tracks"
+        next_path = f"{first_path}?offset=1"
         updates = []
+        api = AppleMusicApi(None, None, "us", "en-US")
 
-        async def report(progress):
-            updates.append(progress)
+        async def request_page(path, **_options):
+            if path == endpoint:
+                return {"data": [{"attributes": {"trackCount": 3}}]}
+            if path == first_path:
+                return {"data": [repeated], "next": next_path}
+            self.assertEqual(path, next_path)
+            self.assertEqual(updates[-1]["completed"], 1)
+            self.assertEqual(updates[-1]["current_title"], "Repeat")
+            return {"data": [repeated, unavailable]}
 
-        items = [
-            item async for item in core_downloader._parse_items_with_progress(
-                playlist_downloader(), PLAYLIST_URL, logging.getLogger("test.playlist"), report,
+        get_metadata = Song.get_metadata
+
+        async def resolve_metadata(media):
+            if media.id == unavailable["id"]:
+                raise ValueError("Unavailable")
+            return await get_metadata(media)
+
+        with (
+            patch.object(api, "_get", new=AsyncMock(side_effect=request_page)) as get_page,
+            patch.object(Song, "get_metadata", resolve_metadata),
+        ):
+            tracks, errors = await core_downloader._discover_tracks(
+                MediaResolver(api), [PLAYLIST_URL],
+                log=logging.getLogger("test.playlist"), progress=updates.append,
             )
-        ]
-        self.assertEqual([item.media.media_id for item in items[1:]], [
-            "123", "123", "123", "123", "456", "456",
-        ])
-        self.assertEqual(
-            [(p["completed"], p["total"], p["current_title"]) for p in updates],
-            [
-                (0, None, ""), (0, 3, ""),
-                (0, 3, "Repeat"), (1, 3, "Repeat"),
-                (1, 3, "Repeat"), (2, 3, "Repeat"),
-                (2, 3, "Unavailable"), (3, 3, "Unavailable"),
-            ],
-        )
+
+        self.assertIn(next_path, [call.args[0] for call in get_page.await_args_list])
+        self.assertEqual(errors, 1)
+        self.assertEqual([(media.id, media.source.index) for media, _, _ in tracks],
+                         [("123", 0), ("123", 1)])
+        self.assertEqual(updates[0], {"completed": 0, "total": None, "current_title": ""})
+        self.assertTrue(any(p and p["completed"] == 2 and p["current_title"] == "Repeat"
+                            for p in updates))
+        self.assertEqual(updates[-2]["completed"], 3)
+        self.assertEqual(updates[-2]["total"], 3)
+        self.assertIsNone(updates[-1])
 
     async def test_task_exposes_parsing_in_rest_and_websocket_without_changing_download_count(self):
         manager = TaskManager()
@@ -119,35 +102,3 @@ class PlaylistParseTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(
             m["type"] == "parsing" and m["parsing"] is None for m in messages
         ))
-
-
-class CliPlaylistParseTests(unittest.TestCase):
-    def test_passthrough_logs_playlist_progress_and_restores_gamdl(self):
-        async def consume_playlist():
-            configured_class = gamdl_cli.AppleMusicDownloader
-            sample = playlist_downloader()
-            sample.__class__ = configured_class
-            return [item async for item in sample.get_download_item_from_url(PLAYLIST_URL)]
-
-        def gamdl_main(**_params):
-            self.assertEqual(sys.argv, ["gamdl", *original_argv[1:]])
-            self.assertEqual(len(asyncio.run(consume_playlist())), 7)
-
-        with TemporaryDirectory() as directory:
-            original_argv = [
-                "amdl", "--config-path", str(Path(directory) / "config.ini"),
-                "-c", "cookies.txt", PLAYLIST_URL,
-            ]
-            with (
-                patch.object(sys, "argv", original_argv),
-                patch.object(gamdl_cli.main, "callback", gamdl_main),
-                capture_logs() as logs,
-            ):
-                with self.assertRaises(SystemExit) as result:
-                    cli.main()
-                self.assertEqual(result.exception.code, 0)
-                messages = [entry["event"] for entry in logs]
-                self.assertIn('Resolving track 1/3: "Repeat"', messages)
-                self.assertIn('Parsed 3/3: "Unavailable" (unavailable)', messages)
-                self.assertIs(sys.argv, original_argv)
-        self.assertIs(gamdl_cli.AppleMusicDownloader, AppleMusicDownloader)

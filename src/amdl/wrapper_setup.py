@@ -1,17 +1,18 @@
 """Local-only Apple Silicon wrapper-v2 setup.
 
 The APK/APKM and extracted Apple libraries never leave the user's Mac.  This
-module deliberately uses only fixed subprocess argument lists and stdlib ZIP
-handling at that trust boundary.
+build uses the release Dockerfile and an isolated package context on the local
+Docker daemon.
 """
 
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import logging
+import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -26,24 +27,27 @@ from pathlib import Path, PurePosixPath
 import httpx
 
 from amdl.dependency_manager import _SUBPROCESS_FLAGS
-from amdl.wrapper_patches import apply_wrapper_fixes
 
 logger = logging.getLogger("amdl.wrapper_setup")
 
-WRAPPER_COMMIT = "100e0a864e883e03a3ac450a780dd9563fff5271"
-WRAPPER_REV = "100e0a8-amdl2"
-WRAPPER_API_VERSION = "0.0.2"
+WRAPPER_COMMIT = "9a6f29f493b1bac5325105ab6edf5dbd8caaae8c"
+WRAPPER_VERSION = "1.0.0"
 SOURCE_URL = f"https://codeload.github.com/glomatico/wrapper-v2/tar.gz/{WRAPPER_COMMIT}"
 WRAPPER_DIR = Path.home() / "Library" / "Application Support" / "AppleMusicDownloader" / "wrapper"
-SOURCE_DIR = WRAPPER_DIR / WRAPPER_REV
-PERSISTENT_DATA_DIR = WRAPPER_DIR / "data"
+SOURCE_DIR = WRAPPER_DIR / WRAPPER_VERSION
 LOG_FILE = WRAPPER_DIR / "setup.log"
-IMAGE_NAME = f"amdl-wrapper-v2:{WRAPPER_REV}"
+IMAGE_NAME = f"amdl-wrapper-v2:{WRAPPER_VERSION}"
 CONTAINER_NAME = "amdl-wrapper-v2"
+LEGACY_CONTAINER_NAME = "wrapper-v2"
+HTTP_PORT = 8080
+HTTP_URL = f"http://127.0.0.1:{HTTP_PORT}"
+DATA_VOLUME = f"amdl-wrapper-v2-{WRAPPER_VERSION}-data"
+ROOTFS = "/srv/wrapper/rootfs"
 APPLE_PACKAGE = "com.apple.android.music"
 APPLE_VERSION = "3.6.0-beta"
 APPLE_BUILD = "1109"
 ARCH = "arm64-v8a"
+APK_SPLIT = "split_config.arm64_v8a.apk"
 _MAX_ARCHIVE_SIZE = 1_000_000_000
 
 
@@ -66,47 +70,56 @@ def _safe_zip(zf: zipfile.ZipFile) -> None:
         path = PurePosixPath(name)
         if "\\" in name or path.is_absolute() or ".." in path.parts:
             raise SetupError("The APK archive contains an unsafe path")
+        if item.flag_bits & 1:
+            raise SetupError("The APK archive contains an encrypted entry")
         total += item.file_size
         if total > _MAX_ARCHIVE_SIZE:
             raise SetupError("The APK archive is unexpectedly large")
 
 
-def inspect_bundle(path: Path, *, require_metadata: bool = True) -> dict:
-    """Validate an APKM's metadata, or an APK's ARM64 library layout."""
+def inspect_bundle(path: Path) -> dict:
+    """Screen local candidates. The upstream build verifies manifests and hashes."""
     if not path.is_file() or path.suffix.lower() not in (".apk", ".apkm"):
         raise SetupError("Select an Apple Music .apk or .apkm file")
     try:
         with zipfile.ZipFile(path) as outer:
             _safe_zip(outer)
+            names = set(outer.namelist())
             if path.suffix.lower() == ".apk":
-                names = set(outer.namelist())
-                if not any(n in names for n in (
-                    "lib/arm64-v8a/libandroidappmusic.so",
-                    "lib/arm64/libandroidappmusic.so",
-                )):
+                if f"lib/{ARCH}/libandroidappmusic.so" not in names:
                     raise SetupError("The APK does not contain ARM64 Apple Music libraries")
                 return {"filename": path.name, "kind": "apk", "compatible": True}
 
+            if not {"base.apk", APK_SPLIT} <= names:
+                raise SetupError("The APKM needs base.apk and its arm64-v8a split")
+            if "info.json" not in names:
+                return {"filename": path.name, "kind": "apkm", "compatible": True}
+            if outer.getinfo("info.json").file_size > 64 * 1024:
+                raise SetupError("The APKM has oversized info.json")
+
             try:
                 info = json.loads(outer.read("info.json"))
-            except (KeyError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-                raise SetupError("The APKM has no valid info.json") from exc
-            valid = (
-                info.get("pname") == APPLE_PACKAGE
-                and info.get("release_version") == APPLE_VERSION
-                and str(info.get("versioncode")) == APPLE_BUILD
-                and ARCH in info.get("arches", [])
-            )
-            if require_metadata and not valid:
+            except (json.JSONDecodeError, UnicodeDecodeError, NotImplementedError) as exc:
+                raise SetupError("The APKM has invalid info.json") from exc
+            if not isinstance(info, dict):
+                raise SetupError("The APKM has invalid info.json")
+            arches = info.get("arches")
+            if (
+                info.get("pname") != APPLE_PACKAGE
+                or info.get("release_version") != APPLE_VERSION
+                or str(info.get("versioncode")) != APPLE_BUILD
+                or not isinstance(arches, list)
+                or ARCH not in arches
+            ):
                 raise SetupError(
                     f"Apple Music {APPLE_VERSION} build {APPLE_BUILD} with arm64-v8a is required"
                 )
             return {
                 "filename": path.name,
                 "kind": "apkm",
-                "compatible": valid,
-                "version": info.get("release_version"),
-                "build": str(info.get("versioncode", "")),
+                "compatible": True,
+                "version": APPLE_VERSION,
+                "build": APPLE_BUILD,
             }
     except zipfile.BadZipFile as exc:
         raise SetupError("The selected APK/APKM is not a valid ZIP archive") from exc
@@ -131,96 +144,13 @@ def find_bundles(downloads: Path | None = None) -> list[Path]:
     return matches
 
 
-def _open_library_apk(bundle: Path) -> tuple[zipfile.ZipFile, io.BytesIO | None]:
-    if bundle.suffix.lower() == ".apk":
-        apk = zipfile.ZipFile(bundle)
-        _safe_zip(apk)
-        return apk, None
-    with zipfile.ZipFile(bundle) as outer:
-        _safe_zip(outer)
-        for member in outer.namelist():
-            if not member.lower().endswith(".apk"):
-                continue
-            data = outer.read(member)
-            holder = io.BytesIO(data)
-            apk = zipfile.ZipFile(holder)
-            _safe_zip(apk)
-            names = set(apk.namelist())
-            if any(n in names for n in (
-                "lib/arm64-v8a/libandroidappmusic.so",
-                "lib/arm64/libandroidappmusic.so",
-            )):
-                return apk, holder
-            apk.close()
-    raise SetupError("The APKM has no ARM64 Apple Music library split")
-
-
-def extract_libraries(bundle: Path, manifest_path: Path, rootfs: Path) -> None:
-    """Extract and hash-check the complete pinned Apple library set."""
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    expected: dict[str, str] = manifest["libs"][ARCH]
-    apk, holder = _open_library_apk(bundle)
-    del holder  # keeps the BytesIO alive until apk is closed
-    try:
-        names = set(apk.namelist())
-        prefix = next(
-            (p for p in ("lib/arm64-v8a", "lib/arm64") if f"{p}/libandroidappmusic.so" in names),
-            None,
-        )
-        if not prefix:
-            raise SetupError("The selected APK has no ARM64 Apple Music libraries")
-        verified: dict[str, bytes] = {}
-        for name, digest in expected.items():
-            member = f"{prefix}/{name}"
-            if member not in names:
-                raise SetupError(f"The Apple Music package is missing {name}")
-            data = apk.read(member)
-            if hashlib.sha256(data).hexdigest() != digest:
-                raise SetupError(f"Apple library hash mismatch: {name}")
-            verified[name] = data
-    finally:
-        apk.close()
-
-    target = rootfs / "system" / "lib64"
-    target.mkdir(parents=True, exist_ok=True)
-    for name, data in verified.items():
-        (target / name).write_bytes(data)
-
-
-def stage_android_system(source: Path, manifest_path: Path, rootfs: Path) -> None:
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    expected: dict[str, str] = manifest["android_system"][ARCH]
-    vendor = source / "vendor" / "android-system" / ARCH
-    for relative, digest in expected.items():
-        path = vendor / relative
-        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            raise SetupError(f"Pinned Android system file failed verification: {relative}")
-    for relative in expected:
-        src = vendor / relative
-        dest = rootfs / "system" / relative
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
-
-
-def _patch_health_endpoint(source: Path) -> None:
-    """Make pinned wrapper /health expose the worker runtime required by the UI."""
-    path = source / "src" / "rust" / "main.rs"
-    text = path.read_text(encoding="utf-8")
-    start = text.find('        ("GET", "/health") => {')
-    end = text.find('        ("GET", "/me") =>', start)
-    if start < 0 or end < 0:
-        raise SetupError("Pinned wrapper health handler is not recognized")
-    replacement = '''        ("GET", "/health") => proxy_json(\n            &mut stream,\n            worker.health(),\n        )?,\n'''
-    path.write_text(text[:start] + replacement + text[end:], encoding="utf-8")
-
-
 def _extract_source(archive: Path, destination: Path) -> None:
     with tarfile.open(archive, "r:gz") as tf:
         members = tf.getmembers()
         top: str | None = None
         for member in members:
             path = PurePosixPath(member.name)
-            if path.is_absolute() or ".." in path.parts or member.issym() or member.islnk():
+            if path.is_absolute() or ".." in path.parts or not (member.isdir() or member.isfile()):
                 raise SetupError("The wrapper source archive contains an unsafe path")
             if path.parts:
                 top = top or path.parts[0]
@@ -241,7 +171,7 @@ def _extract_source(archive: Path, destination: Path) -> None:
                 source_file = tf.extractfile(member)
                 if source_file is None:
                     raise SetupError("The wrapper source archive is incomplete")
-                with target.open("wb") as output:
+                with source_file, target.open("xb") as output:
                     shutil.copyfileobj(source_file, output)
                 target.chmod(member.mode & 0o777)
 
@@ -283,9 +213,12 @@ class WrapperSetupManager:
 
     @staticmethod
     def _log(message: str) -> None:
-        WRAPPER_DIR.mkdir(parents=True, exist_ok=True)
-        with LOG_FILE.open("a", encoding="utf-8") as file:
-            file.write(f"{datetime.now().isoformat(timespec='seconds')} {message}\n")
+        try:
+            WRAPPER_DIR.mkdir(parents=True, exist_ok=True)
+            with LOG_FILE.open("a", encoding="utf-8") as file:
+                file.write(f"{datetime.now().isoformat(timespec='seconds')} {message}\n")
+        except OSError:
+            logger.warning("Could not write Wrapper setup log")
 
     @staticmethod
     def _docker() -> Path | None:
@@ -298,9 +231,21 @@ class WrapperSetupManager:
         return next((p for p in candidates if p and p.is_file()), None)
 
     @staticmethod
-    def _run_docker(docker: Path, args: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    def _docker_socket() -> Path:
+        desktop_socket = Path.home() / ".docker" / "run" / "docker.sock"
+        return desktop_socket if desktop_socket.is_socket() else Path("/var/run/docker.sock")
+
+    def _run_docker(self, docker: Path, args: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        # Use Docker Engine's bundled builder and a local socket even if the
+        # user's shell selects a remote context or Buildx instance.
+        env = os.environ.copy()
+        for name in ("DOCKER_CONTEXT", "DOCKER_HOST", "DOCKER_TLS", "DOCKER_TLS_VERIFY",
+                     "BUILDX_BUILDER", "BUILDKIT_HOST"):
+            env.pop(name, None)
+        env["DOCKER_BUILDKIT"] = "1"
         result = subprocess.run(
-            [str(docker), *args], capture_output=True, text=True, timeout=timeout,
+            [str(docker), "--host", f"unix://{self._docker_socket()}", *args],
+            capture_output=True, text=True, timeout=timeout, env=env,
             creationflags=_SUBPROCESS_FLAGS,
         )
         if result.returncode:
@@ -311,24 +256,17 @@ class WrapperSetupManager:
         try:
             self._run_docker(docker, ["info", "--format", "{{.ServerVersion}}"], 15)
             return True
-        except (SetupError, subprocess.TimeoutExpired):
+        except (SetupError, OSError, subprocess.TimeoutExpired):
             return False
 
-    @staticmethod
-    def _docker_socket_running() -> bool:
-        for path in (Path.home() / ".docker" / "run" / "docker.sock", Path("/var/run/docker.sock")):
-            if not path.exists():
-                continue
-            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    def _docker_socket_running(self) -> bool:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(0.5)
             try:
-                client.connect(str(path))
+                client.connect(str(self._docker_socket()))
                 return True
             except OSError:
-                pass
-            finally:
-                client.close()
-        return False
+                return False
 
     def _ensure_docker(self) -> Path:
         docker = self._docker()
@@ -348,42 +286,60 @@ class WrapperSetupManager:
 
     @staticmethod
     def _probe() -> dict | None:
-        try:
-            response = httpx.get("http://127.0.0.1/health", timeout=3.0)
-            response.raise_for_status()
-            body = response.json()
-            if not isinstance(body, dict):
+        with httpx.Client(timeout=3.0, trust_env=False) as client:
+            try:
+                response = client.get(f"{HTTP_URL}/info")
+                response.raise_for_status()
+                info = response.json()
+            except (httpx.HTTPError, ValueError):
                 return None
-            runtime = body.get("runtime") if isinstance(body.get("runtime"), dict) else {}
-            if not runtime:
-                # Older compatible wrappers expose runtime readiness only on
-                # /me.  Read it locally, retain only the non-secret fields.
-                me_response = httpx.get("http://127.0.0.1/me", timeout=3.0)
-                me_response.raise_for_status()
-                me = me_response.json()
-                if isinstance(me, dict):
-                    runtime = me.get("runtime") if isinstance(me.get("runtime"), dict) else {}
-            return {
-                "version": body.get("version"),
-                "compatible": body.get("version") == WRAPPER_API_VERSION,
-                "playback_ready": bool(runtime.get("playback_ready")),
-            }
-        except (httpx.HTTPError, ValueError):
-            return None
+            if not isinstance(info, dict) or not isinstance(info.get("version"), str):
+                return None
+
+            compatible = (
+                info["version"] == WRAPPER_VERSION
+                and info.get("protocol_version") == 1
+                and info.get("context_format") == "temari"
+                and info.get("context_supported") is True
+            )
+            ready = False
+            if compatible:
+                try:
+                    response = client.get(f"{HTTP_URL}/session")
+                    response.raise_for_status()
+                    session = response.json()
+                    ready = isinstance(session, dict) and session.get("state") in (
+                        "logged_out", "authenticated", "expired",
+                    )
+                except (httpx.HTTPError, ValueError):
+                    pass
+            return {"version": info["version"], "compatible": compatible, "playback_ready": ready}
 
     def _containers(self, docker: Path) -> list[dict]:
-        result = self._run_docker(
-            docker, ["ps", "-a", "--format", "{{.Names}}\t{{.Status}}\t{{.Ports}}"], 15
-        )
+        result = self._run_docker(docker, [
+            "ps", "-a", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}",
+        ], 15)
         containers = []
         for line in result.stdout.splitlines():
-            parts = line.split("\t", 2)
-            containers.append({
-                "name": parts[0],
-                "status": parts[1] if len(parts) > 1 else "",
-                "ports": parts[2] if len(parts) > 2 else "",
-            })
+            identifier, name, status, ports = line.split("\t", 3)
+            containers.append({"id": identifier, "name": name, "status": status, "ports": ports})
         return containers
+
+    @staticmethod
+    def _replaced_container(containers: list[dict]) -> dict | None:
+        candidates = {container["name"]: container for container in containers}
+        return candidates.get(CONTAINER_NAME) or candidates.get(LEGACY_CONTAINER_NAME)
+
+    @staticmethod
+    def _check_port(containers: list[dict], existing: dict | None) -> None:
+        published = [
+            container for container in containers
+            if re.search(rf":{HTTP_PORT}->", container["ports"])
+        ]
+        if any(container != existing for container in published) or (
+            not published and not _port_available(HTTP_PORT)
+        ):
+            raise SetupError(f"Port {HTTP_PORT} is already in use by another process or container")
 
     def inspect(self) -> dict:
         with self._lock:
@@ -398,12 +354,22 @@ class WrapperSetupManager:
         }
         docker = self._docker()
         state["docker"] = {"installed": bool(docker), "running": bool(docker and self._docker_socket_running())}
-        probe = self._probe()
-        if probe:
+        probe = self._probe() if state["supported"] else None
+        if probe and probe["compatible"] and probe["playback_ready"]:
             state["container"] = {"name": None, "status": "running", **probe}
-            state["requires_confirmation"] = not (probe["compatible"] and probe["playback_ready"])
+            state["apkm"]["needs_picker"] = False
+        elif state["supported"] and docker and state["docker"]["running"]:
+            try:
+                existing = self._replaced_container(self._containers(docker))
+            except (SetupError, OSError, subprocess.TimeoutExpired):
+                existing = None
+            if existing:
+                state["container"] = {
+                    **state["container"], "name": existing["name"], "status": existing["status"],
+                }
+                state["requires_confirmation"] = True
         with self._lock:
-            if not self._running:
+            if not self._running and self._state["phase"] == "idle":
                 self._state = state
             return dict(self._state)
 
@@ -431,7 +397,7 @@ class WrapperSetupManager:
         marker = SOURCE_DIR / ".amdl-wrapper-commit"
         if marker.is_file() and marker.read_text(encoding="utf-8").strip() == WRAPPER_COMMIT:
             return
-        self._set("downloading", 20, "Downloading pinned wrapper-v2 source")
+        self._set("downloading", 20, f"Downloading Wrapper v2 {WRAPPER_VERSION} source")
         WRAPPER_DIR.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=WRAPPER_DIR) as temp:
             archive = Path(temp) / "source.tar.gz"
@@ -445,14 +411,9 @@ class WrapperSetupManager:
                 raise SetupError("Could not download the pinned wrapper-v2 source") from exc
             extracted = Path(temp) / "source"
             _extract_source(archive, extracted)
-            try:
-                apply_wrapper_fixes(extracted)
-            except (OSError, ValueError) as exc:
-                raise SetupError("Pinned Wrapper source fixes could not be applied") from exc
-            _patch_health_endpoint(extracted)
             (extracted / ".amdl-wrapper-commit").write_text(WRAPPER_COMMIT, encoding="utf-8")
             if SOURCE_DIR.exists():
-                backup = WRAPPER_DIR / f"{WRAPPER_REV}-invalid-{datetime.now():%Y%m%d-%H%M%S}"
+                backup = WRAPPER_DIR / f"{WRAPPER_VERSION}-invalid-{datetime.now():%Y%m%d-%H%M%S-%f}"
                 SOURCE_DIR.rename(backup)
             shutil.move(str(extracted), str(SOURCE_DIR))
 
@@ -464,78 +425,113 @@ class WrapperSetupManager:
         if len(matches) == 1:
             return matches[0]
         if not matches:
-            raise SetupError("No compatible APKM was found in Downloads; choose one manually")
-        raise SetupError("Multiple compatible APKM files were found; choose one manually")
+            raise SetupError("No compatible APK/APKM was found in Downloads; choose one manually")
+        raise SetupError("Multiple compatible APK/APKM files were found; choose one manually")
 
-    def _backup_existing(self, docker: Path, container: dict) -> None:
-        name = container["name"]
-        if name not in ("wrapper-v2", CONTAINER_NAME):
-            raise SetupError("Ports 80 or 10020 are used by another Docker container")
-        if container["status"].lower().startswith("up"):
-            self._run_docker(docker, ["stop", name], 60)
-        backup = f"wrapper-v2-backup-{datetime.now():%Y%m%d-%H%M%S}"
-        self._run_docker(docker, ["rename", name, backup])
-
-    def _setup(self, requested: Path | None, replace_existing: bool) -> None:
-        try:
-            if platform.system() != "Darwin" or platform.machine().lower() not in ("arm64", "aarch64"):
-                raise SetupError("One-click Wrapper setup currently supports Apple Silicon macOS only")
-            self._set("checking", 5, "Checking Docker, APKM, and existing Wrapper")
-            docker = self._ensure_docker()
-            bundle = self._select_bundle(requested)
-            probe = self._probe()
-            if probe and probe["compatible"] and probe["playback_ready"]:
-                self._set("ready", 100, "Existing compatible Wrapper is ready")
-                return
-            containers = self._containers(docker)
-            occupying = next((c for c in containers if c["name"] in ("wrapper-v2", CONTAINER_NAME)), None)
-            if not occupying:
-                occupying = next((c for c in containers if "0.0.0.0:80->" in c["ports"] or ":10020->" in c["ports"]), None)
-            if occupying and not replace_existing:
-                raise ReplaceConfirmationRequired("An existing Wrapper must be backed up before setup")
-            if occupying:
-                self._backup_existing(docker, occupying)
-            elif not _port_available(80) or not _port_available(10020):
-                raise SetupError("Port 80 or 10020 is already in use by a non-Wrapper process")
-
-            self._download_source()
-            manifest = SOURCE_DIR / "LIBS_VERSION.json"
-            rootfs = SOURCE_DIR / "rootfs"
-            self._set("extracting", 42, "Verifying Apple Music libraries")
-            extract_libraries(bundle, manifest, rootfs)
-            stage_android_system(SOURCE_DIR, manifest, rootfs)
-
-            image_exists = subprocess.run(
-                [str(docker), "image", "inspect", IMAGE_NAME], capture_output=True,
-                timeout=15,
-                creationflags=_SUBPROCESS_FLAGS,
-            ).returncode == 0
-            if not image_exists:
-                self._set("building", 55, "Building the local Wrapper image")
+    def _build_image(self, docker: Path, bundle: Path) -> None:
+        with tempfile.TemporaryDirectory(prefix="amdl-wrapper-apk-") as temp:
+            private_package = Path(temp) / "AppleMusic.package"
+            shutil.copyfile(bundle, private_package)
+            digest = hashlib.sha256()
+            with private_package.open("rb") as package:
+                for chunk in iter(lambda: package.read(128 * 1024), b""):
+                    digest.update(chunk)
+            try:
                 self._run_docker(docker, [
                     "build", "--platform", "linux/arm64",
-                    "--build-arg", f"TARGET_ARCH={ARCH}",
-                    "--build-arg", "BUILD_PLATFORM=linux/amd64",
-                    "--build-arg", "RUNTIME_PLATFORM=linux/arm64",
-                    "-t", IMAGE_NAME, str(SOURCE_DIR),
+                    "--build-context", f"apple_apk={temp}",
+                    "--build-arg", f"APPLE_APK_SHA256={digest.hexdigest()}",
+                    "--tag", IMAGE_NAME, str(SOURCE_DIR),
                 ], 3600)
+            except SetupError as exc:
+                raise SetupError(
+                    f"Wrapper image build failed. Check Docker Desktop and the pinned "
+                    f"Apple Music {APPLE_VERSION} build {APPLE_BUILD} arm64 APK/APKM."
+                ) from exc
 
-            self._set("starting", 88, "Starting Wrapper and checking playback runtime")
-            PERSISTENT_DATA_DIR.mkdir(parents=True, exist_ok=True)
-            self._run_docker(docker, [
-                "run", "-d", "--name", CONTAINER_NAME, "--restart", "unless-stopped",
-                "--cap-add", "SYS_ADMIN", "--cap-add", "SYS_CHROOT", "--cap-add", "SYS_PTRACE",
-                "--security-opt", "apparmor=unconfined", "-p", "80:80", "-p", "10020:10020",
-                "-v", f"{PERSISTENT_DATA_DIR}:/app/rootfs/data/data/com.apple.android.music/files",
+    def _start_container(self, docker: Path, existing: dict | None) -> dict:
+        old_id = existing["id"] if existing else None
+        was_running = bool(existing and existing["status"].lower().startswith(("up", "restarting")))
+        stopped = backed_up = False
+        new_id = None
+        try:
+            if old_id is not None:
+                if was_running:
+                    self._run_docker(docker, ["stop", old_id], 60)
+                    stopped = True
+                backup = f"wrapper-v2-backup-{datetime.now():%Y%m%d-%H%M%S-%f}"
+                self._run_docker(docker, ["rename", old_id, backup])
+                backed_up = True
+            if not _port_available(HTTP_PORT):
+                raise SetupError(f"Port {HTTP_PORT} is already in use by another process or container")
+
+            result = self._run_docker(docker, [
+                "create", "--pull", "never", "--name", CONTAINER_NAME, "--restart", "unless-stopped", "--init",
+                "--user", "1000:1000", "--read-only", "--cap-drop", "ALL",
+                "--cap-add", "SYS_ADMIN", "--cap-add", "SYS_CHROOT",
+                "--security-opt", "apparmor=unconfined", "--stop-timeout", "15",
+                "--tmpfs", f"{ROOTFS}/tmp:rw,nosuid,nodev,mode=1777",
+                "-p", f"127.0.0.1:{HTTP_PORT}:80",
+                "-v", f"{DATA_VOLUME}:{ROOTFS}/data/data/com.apple.android.music/files",
                 IMAGE_NAME,
             ], 60)
+            new_id = result.stdout.strip()
+            if not new_id:
+                raise SetupError("Docker did not return the new Wrapper container ID")
+            self._run_docker(docker, ["start", new_id], 60)
+
             for _ in range(30):
                 probe = self._probe()
                 if probe and probe["compatible"] and probe["playback_ready"]:
-                    self._set("ready", 100, "Wrapper is ready for Apple Music login")
-                    return
+                    return probe
                 time.sleep(2)
-            raise SetupError("Wrapper started, but its Apple playback runtime is not ready")
+            raise SetupError("Wrapper started, but its Apple Music session worker is not ready")
+        except (SetupError, OSError, subprocess.TimeoutExpired):
+            try:
+                if new_id:
+                    # Do not remove the named session volume, even on failure.
+                    self._run_docker(docker, ["rm", "-f", new_id], 60)
+                if backed_up:
+                    self._run_docker(docker, ["rename", old_id, existing["name"]])
+                if stopped:
+                    self._run_docker(docker, ["start", old_id], 60)
+            except (SetupError, OSError, subprocess.TimeoutExpired) as exc:
+                raise SetupError("Wrapper setup failed and Docker could not finish rollback") from exc
+            raise
+
+    def _setup(self, requested: Path | None, replace_existing: bool) -> None:
+        try:
+            if not self._base_state()["supported"]:
+                raise SetupError("One-click Wrapper setup currently supports Apple Silicon macOS only")
+            self._set("checking", 5, "Checking for a local Wrapper v2 installation")
+            probe = self._probe()
+            if probe and probe["compatible"] and probe["playback_ready"]:
+                self._set("ready", 100, "Existing Wrapper v2 is ready",
+                          container={"name": None, "status": "running", **probe})
+                return
+
+            docker = self._ensure_docker()
+            containers = self._containers(docker)
+            existing = self._replaced_container(containers)
+            if existing and not replace_existing:
+                raise ReplaceConfirmationRequired("An existing Wrapper must be backed up before setup")
+            self._check_port(containers, existing)
+
+            bundle = self._select_bundle(requested)
+            self._download_source()
+            self._set("building", 55, "Building Wrapper and verifying the Apple Music package in Docker")
+            self._build_image(docker, bundle)
+
+            containers = self._containers(docker)
+            current = self._replaced_container(containers)
+            if current and (not existing or current["id"] != existing["id"]):
+                raise ReplaceConfirmationRequired("The existing Wrapper changed during setup. Confirm replacement again.")
+            self._check_port(containers, current)
+
+            self._set("starting", 88, "Starting Wrapper and checking its Apple Music session worker")
+            probe = self._start_container(docker, current)
+            self._set("ready", 100, "Wrapper v2 is ready for Apple Music login",
+                      container={"name": CONTAINER_NAME, "status": "running", **probe})
         except ReplaceConfirmationRequired as exc:
             self._set("error", 5, str(exc), error=str(exc), requires_confirmation=True)
         except (SetupError, OSError, KeyError, json.JSONDecodeError, tarfile.TarError, zipfile.BadZipFile, subprocess.TimeoutExpired) as exc:

@@ -6,119 +6,99 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from gamdl.media import DEFAULT_AUTO_SELECT, MediaResolver, SelectionKind, Song
+
 from amdl import core_downloader, task_manager
 from amdl.server import TaskInfoResponse
 from amdl.task_manager import DownloadTask, TaskManager, TaskStatus
 
 
 class ParseProgressTests(unittest.IsolatedAsyncioTestCase):
-    async def test_artist_subalbums_each_have_their_own_progress(self):
-        updates = []
-
-        class Downloader:
-            async def get_download_item_from_url(self, url):
+    async def test_artist_discovery_reports_progress_across_subalbums(self):
+        async def iter_artist_relationship(_artist_id, relationship):
+            if relationship == "albums":
                 for album in range(2):
-                    yield SimpleNamespace(media=SimpleNamespace(
-                        partial=True, error=None, media_metadata={
-                            "type": "albums", "relationships": {"tracks": {"data": [{}, {}]}},
-                        },
-                    ))
-                    for index in range(2):
-                        yield SimpleNamespace(media=SimpleNamespace(
-                            partial=False, error=None, media_metadata={
-                                "type": "songs", "attributes": {"name": f"{album}/{index}"},
-                            },
-                        ))
+                    yield {"id": str(album), "type": "albums"}
 
-        async for _ in core_downloader._parse_items_with_progress(
-            Downloader(), "artist", logging.getLogger("test.parse"),
-            lambda update: updates.append(tuple(update.values())),
-        ):
-            pass
-        self.assertEqual(updates, [(0, None, ""), (0, 2, ""), (1, 2, "0/0"),
-                                  (2, 2, "0/1"), (0, 2, ""), (1, 2, "1/0"), (2, 2, "1/1")])
+        async def iter_album_tracks(album_id, *, is_library):
+            self.assertFalse(is_library)
+            for index in range(2):
+                yield {
+                    "id": f"{album_id}{index}", "type": "songs",
+                    "attributes": {"name": f"{album_id}/{index}"},
+                }
 
-    async def test_streaming_cli_counts_every_track_without_retaining_items(self):
-        from gamdl.interface.types import AppleMusicMedia
-        from gamdl.downloader.types import DownloadItem
-
+        api = SimpleNamespace(
+            iter_artist_relationship=iter_artist_relationship,
+            iter_album_tracks=iter_album_tracks,
+        )
+        resolver = MediaResolver(
+            api, auto_select=[*DEFAULT_AUTO_SELECT, SelectionKind.ARTIST_ALL_ALBUMS],
+        )
         updates = []
+        tracks, errors = await core_downloader._discover_tracks(
+            resolver, ["https://music.apple.com/us/artist/42"],
+            log=logging.getLogger("test.parse"), progress=updates.append,
+        )
 
-        class Downloader:
-            async def get_download_item_from_url(self, url):
-                for index in range(100):
-                    media = AppleMusicMedia(str(index), index=index, total=100, media_metadata={
-                        "type": "songs", "attributes": {"name": f"Song {index}"},
-                    })
-                    yield DownloadItem(media)
-                    media.partial = False
-                    yield DownloadItem(media)
+        self.assertEqual(errors, 0)
+        self.assertEqual([(media.source.id, media.source.index) for media, _, _ in tracks],
+                         [("0", 0), ("0", 1), ("1", 0), ("1", 1)])
+        self.assertEqual([title for _, _, title in tracks], ["0/0", "0/1", "1/0", "1/1"])
+        titles = [p["current_title"] for p in updates if p and p["completed"]]
+        self.assertEqual(list(dict.fromkeys(titles)), ["0/0", "0/1", "1/0", "1/1"])
+        self.assertEqual(updates[-2]["total"], 4)
+        self.assertIsNone(updates[-1])
 
-        async for _ in core_downloader._parse_items_with_progress(
-            Downloader(), "playlist", logging.getLogger("test.parse"),
-            lambda update: updates.append(tuple(update.values())),
-        ):
-            pass
-        self.assertEqual(updates[-1], (100, 100, "Song 99"))
-
-    async def test_playlist_reports_total_and_current_song_before_slow_resolution(self):
+    async def test_discovery_reports_each_track_before_requesting_the_next(self):
         updates = []
-        first = SimpleNamespace(
-            partial=True, error=None,
-            media_metadata={"type": "songs", "attributes": {"name": "First"}},
-        )
-        failed = SimpleNamespace(
-            partial=False, error=RuntimeError("unavailable"),
-            media_metadata={"type": "songs", "attributes": {"name": "Unavailable"}},
-        )
-        playlist = SimpleNamespace(
-            partial=True, error=None,
-            media_metadata={"type": "playlists", "relationships": {
-                "tracks": {"data": [{"id": "1"}, {"id": "2"}]},
-            }},
-        )
+        api = SimpleNamespace()
+
+        async def from_url(_url):
+            for index in range(100):
+                if index:
+                    self.assertEqual(updates[-1]["completed"], index)
+                    self.assertEqual(updates[-1]["current_title"], f"Song {index - 1}")
+                media_id = str(index)
+                yield Song.from_metadata({
+                    "id": media_id, "type": "songs",
+                    "attributes": {"name": f"Song {index}"},
+                }, api=api)
 
         async def report(update):
-            updates.append(tuple(update.values()))
+            updates.append(update)
 
-        class Downloader:
-            async def get_download_item_from_url(self, url):
-                yield SimpleNamespace(media=playlist)
-                yield SimpleNamespace(media=first)
-                # This runs before the next item is yielded, as real network work does.
-                self_test.assertEqual(updates[-1], (0, 2, "First"))
-                first.partial = False
-                yield SimpleNamespace(media=first)
-                yield SimpleNamespace(media=failed)
-
-        self_test = self
-        items = [item async for item in core_downloader._parse_items_with_progress(
-            Downloader(), "playlist", logging.getLogger("test.parse"), report,
-        )]
-        self.assertEqual(len(items), 4)
-        self.assertEqual(updates[0], (0, None, ""))
-        self.assertIn((0, 2, ""), updates)
-        self.assertIn((1, 2, "First"), updates)
-        self.assertEqual(updates[-1], (2, 2, "Unavailable"))
+        tracks, errors = await core_downloader._discover_tracks(
+            SimpleNamespace(from_url=from_url), ["playlist"],
+            log=logging.getLogger("test.parse"), progress=report,
+        )
+        self.assertEqual(errors, 0)
+        self.assertEqual(len(tracks), 100)
+        self.assertEqual(updates[0], {"completed": 0, "total": None, "current_title": ""})
+        self.assertEqual(updates[-2], {"completed": 100, "total": 100, "current_title": "Song 99"})
+        self.assertIsNone(updates[-1])
 
     async def test_unknown_total_and_new_url_reset(self):
         updates = []
+        api = SimpleNamespace()
 
-        class Downloader:
-            async def get_download_item_from_url(self, url):
-                yield SimpleNamespace(media=SimpleNamespace(
-                    partial=False, error=None,
-                    media_metadata={"type": "songs", "attributes": {"name": url}},
-                ))
+        async def from_url(url):
+            yield Song.from_metadata({
+                "id": url, "type": "songs", "attributes": {"name": url},
+            }, api=api)
 
-        for url in ("one", "two"):
-            async for _ in core_downloader._parse_items_with_progress(
-                Downloader(), url, logging.getLogger("test.parse"),
-                lambda update: updates.append(tuple(update.values())),
-            ):
-                pass
-        self.assertEqual(updates, [(0, None, ""), (1, None, "one"),
-                                  (0, None, ""), (1, None, "two")])
+        tracks, errors = await core_downloader._discover_tracks(
+            SimpleNamespace(from_url=from_url), ["one", "two"],
+            log=logging.getLogger("test.parse"), progress=updates.append,
+        )
+        self.assertEqual(errors, 0)
+        self.assertEqual([title for _, _, title in tracks], ["one", "two"])
+        self.assertEqual(
+            [(p["completed"], p["total"], p["current_title"]) if p is not None else None
+             for p in updates],
+            [(0, None, ""), (1, None, "one"), (1, 1, "one"), None,
+             (0, None, ""), (1, None, "two"), (1, 1, "two"), None],
+        )
 
     async def test_parse_failure_does_not_count_as_download_success(self):
         manager = TaskManager()

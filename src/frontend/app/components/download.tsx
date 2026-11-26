@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import TagInput from "./TagInput";
-import { FormState, DEFAULT_FORM, getWrapperStatus, useSubmitTask } from "../service";
+import { FormState, DEFAULT_FORM, getWrapperStatus, isAlacCodec, useSubmitTask } from "../service";
 import type { WrapperStatus } from "../service";
 import { useI18n } from "../i18n";
 import { useToast } from "./Toast";
@@ -37,7 +37,7 @@ export default function Download({ onNavigate }: { onNavigate?: (id: string) => 
   const [form, setForm] = useState<FormState>(DEFAULT_FORM);
   const [existingLibraryPath, setExistingLibraryPath] = useState("");
   const [hover, setHover] = useState(false);
-  const [wrapperStatus, setWrapperStatus] = useState<WrapperStatus | null>(null);
+  const [checkedWrapper, setCheckedWrapper] = useState<{ url: string; status: WrapperStatus } | null>(null);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -59,9 +59,13 @@ export default function Download({ onNavigate }: { onNavigate?: (id: string) => 
 
   useEffect(() => {
     if (!form.use_wrapper) return;
-    getWrapperStatus(form.wrapper_url)
-      .then(setWrapperStatus)
-      .catch(() => setWrapperStatus(null));
+    const check = new AbortController();
+    getWrapperStatus(form.wrapper_url, check.signal)
+      .then((status) => {
+        if (!check.signal.aborted) setCheckedWrapper({ url: form.wrapper_url, status });
+      })
+      .catch(() => { if (!check.signal.aborted) setCheckedWrapper(null); });
+    return () => check.abort();
   }, [form.use_wrapper, form.wrapper_url]);
 
   const set = (key: keyof FormState, value: string | boolean | number) => {
@@ -88,7 +92,7 @@ export default function Download({ onNavigate }: { onNavigate?: (id: string) => 
       const next = {
         ...prev,
         codec_song: codec,
-        audio_format: codec === "alac" ? "" : prev.audio_format,
+        audio_format: isAlacCodec(codec) ? "" : prev.audio_format,
       };
       const { urls: _urls, ...rest } = next;
       void _urls;
@@ -126,6 +130,7 @@ export default function Download({ onNavigate }: { onNavigate?: (id: string) => 
     }
   };
 
+  const wrapperStatus = checkedWrapper?.url === form.wrapper_url ? checkedWrapper.status : null;
   const wrapperReady = Boolean(
     wrapperStatus?.reachable
     && wrapperStatus.compatible
@@ -320,6 +325,8 @@ export default function Download({ onNavigate }: { onNavigate?: (id: string) => 
             <option value="aac-he-web">AAC-HE (web)</option>
             <option value="atmos">Dolby Atmos</option>
             <option value="alac" disabled={!form.use_wrapper}>{t("download.alac")}</option>
+            <option value="alac-lossless" disabled={!form.use_wrapper}>{t("download.alac_lossless")}</option>
+            <option value="alac-hires" disabled={!form.use_wrapper}>{t("download.alac_hires")}</option>
           </select>
         </div>
 
@@ -332,7 +339,7 @@ export default function Download({ onNavigate }: { onNavigate?: (id: string) => 
             <select
               className="input"
               value={form.audio_format}
-              disabled={form.codec_song === "alac"}
+              disabled={isAlacCodec(form.codec_song)}
               onChange={(e) => set("audio_format", e.target.value)}
             >
               {(locale === "zh" ? AUDIO_FORMATS_ZH : AUDIO_FORMATS).map((fmt) => (

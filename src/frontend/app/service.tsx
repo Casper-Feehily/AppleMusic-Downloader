@@ -9,18 +9,13 @@ export interface FormState {
   cookies_path: string;
   use_wrapper: boolean;
   wrapper_url: string;
-  wrapper_decrypt_host: string;
-  wrapper_decrypt_port: number;
   output_path: string;
   output_layout: "artist_album" | "artist" | "flat";
   temp_path: string;
   ffmpeg_path: string;
-  mp4box_path: string;
-  nm3u8dlre_path: string;
   audio_format: string;
   codec_song: string;
   codec_music_video: string;
-  download_mode: string;
   cover_format: string;
   cover_size: number;
   synced_lyrics_format: string;
@@ -71,10 +66,10 @@ export interface DependencyCheckResponse {
 
 export interface WrapperStatus {
   reachable: boolean;
-  version?: string;
+  version: string | null;
   compatible: boolean;
   authenticated: boolean;
-  auth_state: string;
+  auth_state: "unknown" | "logged_out" | "expired" | "awaiting_2fa" | "authenticated";
   playback_ready: boolean;
 }
 
@@ -117,19 +112,14 @@ export const DEFAULT_FORM: FormState = {
   urls: "",
   cookies_path: "",
   use_wrapper: true,
-  wrapper_url: "http://127.0.0.1",
-  wrapper_decrypt_host: "127.0.0.1",
-  wrapper_decrypt_port: 10020,
+  wrapper_url: "http://127.0.0.1:8080",
   output_path: "./Apple Music",
   output_layout: "artist_album",
   temp_path: "./temp",
   ffmpeg_path: "ffmpeg",
-  mp4box_path: "MP4Box",
-  nm3u8dlre_path: "N_m3u8DL-RE",
   audio_format: "",
   codec_song: "aac-web",
   codec_music_video: "h264",
-  download_mode: "ytdlp",
   cover_format: "jpg",
   cover_size: 1200,
   synced_lyrics_format: "lrc",
@@ -207,17 +197,13 @@ export function useSubmitTask(onSuccess?: () => void) {
       cookies_path: form.cookies_path.trim() || null,
       use_wrapper: form.use_wrapper,
       wrapper_url: form.wrapper_url.trim(),
-      wrapper_decrypt_host: form.wrapper_decrypt_host.trim(),
-      wrapper_decrypt_port: form.wrapper_decrypt_port,
       output_path: form.output_path.trim(),
       output_layout: form.output_layout,
       existing_library_path: existingLibraryPath.trim() || null,
       temp_path: form.temp_path.trim(),
       ffmpeg_path: form.ffmpeg_path.trim(),
-      nm3u8dlre_path: form.nm3u8dlre_path.trim(),
       codec_song: form.codec_song,
       codec_music_video: form.codec_music_video,
-      download_mode: form.download_mode,
       cover_format: form.cover_format,
       cover_size: form.cover_size,
       synced_lyrics_format: form.synced_lyrics_format,
@@ -259,9 +245,13 @@ export function useSubmitTask(onSuccess?: () => void) {
   };
 }
 
-export async function getWrapperStatus(wrapperUrl: string): Promise<WrapperStatus> {
+export function isAlacCodec(codec: string): boolean {
+  return codec === "alac" || codec === "alac-lossless" || codec === "alac-hires";
+}
+
+export async function getWrapperStatus(wrapperUrl: string, signal?: AbortSignal): Promise<WrapperStatus> {
   const params = new URLSearchParams({ wrapper_url: wrapperUrl });
-  const response = await fetch(`/api/wrapper/status?${params.toString()}`);
+  const response = await fetch(`/api/wrapper/status?${params.toString()}`, { signal, cache: "no-store" });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     const detail = typeof body?.detail === "string" ? `: ${body.detail}` : "";
@@ -306,12 +296,10 @@ export function useCancelTask(onDone?: () => void) {
 export function useDependencyCheck() {
   const [deps, setDeps] = useState<DependencyCheckItem[]>([]);
 
-  const check = useCallback(async (ffmpegPath: string, mp4boxPath: string, nm3u8dlrePath: string) => {
+  const check = useCallback(async (ffmpegPath: string) => {
     try {
       const params = new URLSearchParams();
       if (ffmpegPath) params.set("ffmpeg_path", ffmpegPath);
-      if (mp4boxPath) params.set("mp4box_path", mp4boxPath);
-      if (nm3u8dlrePath) params.set("nm3u8dlre_path", nm3u8dlrePath);
       const res = await fetch(`/api/dependencies?${params.toString()}`);
       const data = (await res.json()) as DependencyCheckResponse;
       setDeps(data.dependencies);
