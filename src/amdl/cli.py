@@ -21,26 +21,29 @@ def cli(ctx: click.Context) -> None:
 
 
 @cli.command("server")
-@click.option("--host", default="127.0.0.1", show_default=True, help="Listen address.")
-@click.option("--port", default=8000, show_default=True, type=int, help="Listen port.")
+@click.option("-h", "--host", default="127.0.0.1", show_default=True, help="Listen address.")
+@click.option("-p", "--port", type=click.IntRange(1, 65535), help="Listen port (default: $PORT or 8000).")
 @click.option(
+    "-l",
     "--log-level",
     default="info",
     show_default=True,
     type=click.Choice(["debug", "info", "warning", "error"], case_sensitive=False),
     help="Log level.",
 )
-def server_cmd(host: str, port: int, log_level: str) -> None:
+def server_cmd(host: str, port: int | None, log_level: str) -> None:
     """Start the API server."""
     from amdl.server import run_server
     run_server(host=host, port=port, log_level=log_level)
 
 
 @cli.command("desktop")
-def desktop_cmd() -> None:
+@click.option("-h", "--host", default="127.0.0.1", show_default=True, help="Listen address.")
+@click.option("-p", "--port", type=click.IntRange(1, 65535), help="Listen port (default: first free port from 8000).")
+def desktop_cmd(host: str, port: int | None) -> None:
     """Launch the desktop app."""
     from amdl.server import run_desktop
-    run_desktop()
+    run_desktop(host=host, port=port)
 
 
 def main() -> None:
@@ -53,28 +56,6 @@ def main() -> None:
       - anything else → passthrough to gamdl CLI
     """
     args = sys.argv[1:]
-
-    # ── backward-compat: --server / --desktop flags ──────────
-    if args and args[0] == "--server":
-        from amdl.server import run_server
-        host, port, log_level = "127.0.0.1", 8000, "info"
-        i = 1
-        while i < len(args):
-            if args[i] == "--host" and i + 1 < len(args):
-                host = args[i + 1]; i += 2
-            elif args[i] == "--port" and i + 1 < len(args):
-                port = int(args[i + 1]); i += 2
-            elif args[i] == "--log-level" and i + 1 < len(args):
-                log_level = args[i + 1]; i += 2
-            else:
-                i += 1
-        run_server(host=host, port=port, log_level=log_level)
-        return
-
-    if args and args[0] == "--desktop":
-        from amdl.server import run_desktop
-        run_desktop()
-        return
 
     if args and args[0] in ("server", "desktop", "--version"):
         cli(args=args, standalone_mode=False)
@@ -91,6 +72,14 @@ def main() -> None:
     if args[0] == "--gamdl-help":
         _passthrough_to_gamdl(["--help"])
         return
+
+    # Accept legacy launch flags before or after their options.
+    options = args[:args.index("--")] if "--" in args else args
+    for flag in ("--server", "--desktop"):
+        if flag in options:
+            args.remove(flag)
+            cli(args=[flag[2:], *args], standalone_mode=False)
+            return
 
     _passthrough_to_gamdl(args)
 
@@ -234,7 +223,7 @@ AppleMusic Downloader (amdl) v{__version__}
 
 Usage:
   amdl server [--host HOST] [--port PORT]   Start API server
-  amdl desktop                            Launch desktop app
+  amdl desktop [--host HOST] [--port PORT] Launch desktop app
   amdl rip [OPTIONS] URL...               Download songs, albums or playlists
   amdl --gamdl-help                       Show all Gamdl commands
   amdl rip --help                         Show download options

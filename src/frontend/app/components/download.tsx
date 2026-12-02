@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
-import { DEFAULT_FORM, getWrapperStatus, isAlacCodec, useSubmitTask, useTasks } from "../service";
+import { apiUrl, DEFAULT_FORM, getWrapperStatus, isAlacCodec, useSubmitTask, useTasks } from "../service";
 import type { FormState, WrapperStatus } from "../service";
 import { getCurrentTask } from "../task-progress";
 import TagInput, { parseTags } from "./TagInput";
@@ -12,7 +12,7 @@ import { useToast } from "./Toast";
 const AUDIO_FORMATS = ["mp3", "flac", "wav", "aac", "m4a", "ogg"];
 
 function saveOptions(options: Partial<FormState>) {
-  fetch("/api/settings", {
+  fetch(apiUrl("/api/settings"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(options),
@@ -35,7 +35,7 @@ export default function Download({ onNavigate }: { onNavigate: (id: string) => v
 
   useEffect(() => {
     let active = true;
-    fetch("/api/settings")
+    fetch(apiUrl("/api/settings"))
       .then((response) => response.ok ? response.json() : null)
       .catch(() => null)
       .then((settings) => {

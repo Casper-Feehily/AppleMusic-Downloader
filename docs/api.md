@@ -233,7 +233,7 @@ Get details of a specific task.
 
 ### DELETE /api/tasks/{task_id}
 
-Cancel a pending or running task.
+Cancel a pending or running task, or remove a finished task from history. Pass `?delete=true` to cancel and remove a task in one request. Downloaded files are retained.
 
 **Response:**
 ```json
@@ -242,8 +242,12 @@ Cancel a pending or running task.
 
 **Error (404):**
 ```json
-{"detail": "Task not found or finished: task-xxx"}
+{"detail": "Task not found: task-xxx"}
 ```
+
+### DELETE /api/tasks
+
+Remove finished tasks from history. The response includes `cleared_count`.
 
 ---
 

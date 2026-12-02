@@ -1,103 +1,284 @@
-name: Publish v2.4.20 installers from completed builds
+# ─────────────────────────────────────────────────────────────────
+# AppleMusic Downloader — Cross-platform Build & Release
+#
+# Triggers:
+#   - push / pull_request to master
+#   - pushing a tag v*  (e.g. v2.0.0) → creates a GitHub Release
+# ─────────────────────────────────────────────────────────────────
+
+name: Build & Release
+
 on:
+  workflow_dispatch:
   push:
     branches: [master]
+    tags: ["v*"]
+  pull_request:
+    branches: [master]
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: 20
+
 jobs:
-  publish:
-    if: github.event.before == 'bff248cdd6586422eca3c8927cc40b2b5546799a'
+  # ─────────────────────────────────────────────────────────────
+  # Lint & Test (fast, runs first)
+  # ─────────────────────────────────────────────────────────────
+  lint:
+    name: Lint & Type Check
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+          cache-dependency-path: src/frontend/package-lock.json
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[desktop]"
+
+      - name: Python regression tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Install frontend deps
+        working-directory: src/frontend
+        run: npm ci
+
+      - name: Lint frontend
+        working-directory: src/frontend
+        run: npm run lint
+
+      - name: TypeScript check
+        working-directory: src/frontend
+        run: npx tsc --noEmit
+
+      - name: Frontend regression tests
+        working-directory: src/frontend
+        run: npm test
+
+  # ─────────────────────────────────────────────────────────────
+  # CLI wheel and source distribution
+  # ─────────────────────────────────────────────────────────────
+  cli:
+    name: Build CLI package
+    needs: [lint]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Build and validate CLI distributions
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check dist/*
+          python -m pip install dist/*.whl
+          amdl --version
+          amdl --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: applemusic-dl-cli
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  # ─────────────────────────────────────────────────────────────
+  # Build matrix: macOS · Windows
+  # ─────────────────────────────────────────────────────────────
+  build:
+    name: "Build (${{ matrix.os }})"
+    needs: [lint]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-arm64
+            runner: macos-15
+            artifact: AppleMusicDownloader-macos-arm64
+            artifact_path: dist/AppleMusicDownloader-macos-arm64.dmg
+          - os: macos-x64
+            runner: macos-26-intel
+            artifact: AppleMusicDownloader-macos-x64
+            artifact_path: dist/AppleMusicDownloader-macos-x64.dmg
+          - os: windows
+            runner: windows-latest
+            artifact: AppleMusicDownloader-windows-x64
+            artifact_path: dist/AppleMusicDownloader-Setup-windows-x64.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+          cache-dependency-path: src/frontend/package-lock.json
+
+      - name: Build
+        shell: bash
+        env:
+          BUILD_OS: ${{ matrix.os }}
+        run: bash scripts/build.sh "$BUILD_OS"
+
+      - name: Verify bundled FFmpeg (macOS)
+        if: startsWith(matrix.os, 'macos-')
+        env:
+          APP_BUNDLE: dist/${{ matrix.artifact }}.app
+        run: |
+          test -f "$APP_BUNDLE/Contents/Resources/third_party/ffmpeg/LICENSE"
+          "$APP_BUNDLE/Contents/Frameworks/bin/ffmpeg" -version
+          "$APP_BUNDLE/Contents/Frameworks/bin/ffprobe" -version
+          codesign --verify --deep --strict "$APP_BUNDLE"
+
+      - name: Run full platform regression suite (including native update helpers)
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify bundled FFmpeg (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ffmpeg = 'dist/AppleMusicDownloader-windows-x64/bin/ffmpeg.exe'
+          if (-not (Test-Path $ffmpeg)) { throw "Bundled ffmpeg.exe is missing" }
+          & $ffmpeg -version
+          $ffprobe = Join-Path (Split-Path $ffmpeg) "ffprobe.exe"
+          if (-not (Test-Path $ffprobe)) { throw "Bundled ffprobe.exe is missing" }
+          & $ffprobe -version
+          if ($LASTEXITCODE -ne 0) { throw "Bundled ffprobe.exe failed" }
+          if (-not (Test-Path 'dist/AppleMusicDownloader-windows-x64/third_party/ffmpeg/LICENSE')) { throw "FFmpeg license is missing" }
+
+      - name: Build Windows installer
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path src/amdl/__init__.py -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ('${{ github.ref_type }}' -eq 'tag') {
+            $version = '${{ github.ref_name }}'.TrimStart('v')
+          }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" scripts/windows-installer.iss
+
+      - name: Verify Windows installer contents
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $installer = Resolve-Path 'dist/AppleMusicDownloader-Setup-windows-x64.exe'
+          $installDir = Join-Path $env:RUNNER_TEMP 'amdl-install-check'
+          $process = Start-Process -FilePath $installer -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$installDir") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer exited with code $($process.ExitCode)" }
+          $ffmpeg = Join-Path $installDir 'bin/ffmpeg.exe'
+          if (-not (Test-Path $ffmpeg)) { throw "Installed app does not contain FFmpeg" }
+          if (-not (Test-Path (Join-Path $installDir "bin/ffprobe.exe"))) { throw "Installed app does not contain ffprobe" }
+          & $ffmpeg -version
+          if (-not (Test-Path (Join-Path $installDir 'third_party/ffmpeg/LICENSE'))) { throw "Installed app does not contain the FFmpeg license" }
+
+      - name: Smoke test installed Windows application
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $baseUrl = 'http://127.0.0.1:8000'
+          if (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue) {
+            throw 'Port 8000 is already occupied before the installed app test'
+          }
+          $installDir = Join-Path $env:RUNNER_TEMP 'amdl-install-check'
+          $appProcess = Start-Process -FilePath (Join-Path $installDir 'AppleMusicDownloader.exe') -WorkingDirectory $installDir -PassThru
+          try {
+            $health = $null
+            $deadline = (Get-Date).AddSeconds(90)
+            while ((Get-Date) -lt $deadline) {
+              if ($appProcess.HasExited) { throw "Installed application exited with code $($appProcess.ExitCode)" }
+              try {
+                $health = Invoke-RestMethod "$baseUrl/api/health" -TimeoutSec 3
+                break
+              } catch {
+                Start-Sleep -Seconds 2
+              }
+            }
+            if (-not $health) { throw 'Installed application did not start its API within 90 seconds' }
+            $expectedVersion = (Select-String -Path src/amdl/__init__.py -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+            if ($health.version -ne $expectedVersion) { throw "Unexpected app version $($health.version)" }
+            $info = Invoke-RestMethod "$baseUrl/api/info" -TimeoutSec 5
+            if ('alac' -notin $info.supported_codecs_song.value) { throw 'Installed app is missing ALAC support' }
+            $page = Invoke-WebRequest "$baseUrl/" -TimeoutSec 5
+            $asset = [regex]::Match($page.Content, 'src="(/_next/[^"]+\.js[^"]*)"').Groups[1].Value
+            if (-not $asset) { throw 'Installed app did not serve the built frontend' }
+            $assetResponse = Invoke-WebRequest "$baseUrl$asset" -TimeoutSec 5
+            if ($assetResponse.StatusCode -ne 200 -or $assetResponse.RawContentLength -eq 0) { throw 'Installed frontend asset could not be loaded' }
+            Write-Output "Installed app startup, API, ALAC options and frontend assets passed for $($health.version)"
+          } finally {
+            if (-not $appProcess.HasExited) {
+              & taskkill /PID $appProcess.Id /T /F | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'Could not stop the installed application after testing' }
+            }
+          }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact_path }}
+          if-no-files-found: error
+
+  # ─────────────────────────────────────────────────────────────
+  # Release (only on tag push v*)
+  # ─────────────────────────────────────────────────────────────
+  release:
+    name: Create Release
+    needs: [build, cli]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+
     permissions:
       contents: write
-      actions: read
+
     steps:
-      - name: Verify and extract the installer archives
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Generate release checksums
         run: |
-          set -euo pipefail
-          mkdir release-assets
-          while read -r artifact_id digest; do
-            archive=$(mktemp)
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" > "$archive"
-            printf '%s  %s\n' "$digest" "$archive" | sha256sum --check
-            unzip -q "$archive" -d release-assets
-            rm "$archive"
-          done <<'ARTIFACTS'
-          15597900260 0bd5b7999d6c93b99764434301c5500d921f19a4cbbac6ade89964534ffec2c2
-          15595399084 653a233983aacd969eb36c589e0f9ace4bfa073798b27af3a38c1fbd56645d2e
-          15598308827 cbe2ba31ad3f8ffc7b85bcff6c2f24dec171cb840f2239af34dee0bfb4d4d386
-          15597139394 73e494f0cd28e7f28ca159e34da75f1177d4e818e13b8e64121d5d53fb5b3866
-          ARTIFACTS
-          cd release-assets
-          sha256sum \
-            AppleMusicDownloader-Setup-windows-x64.exe \
-            AppleMusicDownloader-macos-arm64.dmg \
-            AppleMusicDownloader-macos-x64.dmg \
-            applemusic_dl-2.4.20-py3-none-any.whl \
-            applemusic_dl-2.4.20.tar.gz > SHA256SUMS.txt
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          root = Path('release-artifacts')
+          files = sorted(path for path in root.rglob('*') if path.is_file())
+          names = [path.name for path in files]
+          if len(names) != len(set(names)):
+              raise SystemExit('Duplicate release asset names')
+          (root / 'SHA256SUMS.txt').write_text(''.join(
+              f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n'
+              for path in files
+          ), encoding='utf-8')
+          PY
 
-      - name: Publish the verified installer set
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          tag=v2.4.20
-          tag_ref="repos/$GITHUB_REPOSITORY/git/ref/tags/$tag"
-          master_sha() {
-            gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha
-          }
-          tag_sha() {
-            gh api "$tag_ref" --jq .object.sha
-          }
-          if [ "$(master_sha)" != "$GITHUB_SHA" ]; then
-            echo 'The default branch changed; stopped before creating the release.' >&2
-            exit 1
-          fi
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx false; then
-            exit 0
-          fi
-          if ! existing_tag=$(tag_sha 2>/dev/null); then
-            existing_tag=''
-          fi
-          if [ -z "$existing_tag" ]; then
-            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-              -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null || true
-            if ! existing_tag=$(tag_sha 2>/dev/null); then
-              existing_tag=''
-            fi
-          fi
-          tag_options=()
-          if [ -n "$existing_tag" ]; then
-            if [ "$existing_tag" != "$GITHUB_SHA" ]; then
-              echo 'The release tag points to a different commit.' >&2
-              exit 1
-            fi
-            tag_options+=(--verify-tag)
-          fi
-          cat > release-notes.md <<'NOTES'
-          ## Wrapper v2 1.0.1 兼容性修复
-
-          - GUI 和 CLI 已适配兼容的 Wrapper v2 1.x 正式版，解决旧版请求 `/me` 时的 404。
-          - Apple Silicon 一键部署默认安装 1.0.1。已有兼容实例可以继续使用。新版 Wrapper 的默认地址为 `http://127.0.0.1:8080`。
-          - 附件包括 Windows x64 安装程序、Apple Silicon 与 Intel macOS DMG、CLI wheel 和源码包。可用 `SHA256SUMS.txt` 核对文件。
-
-          Windows x64 安装与启动检查、两种 macOS 架构的构建和回归测试均通过。安装包内置 FFmpeg 与 ffprobe。[二进制来源](https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1)
-
-          ### English summary
-
-          Supports compatible stable Wrapper v2 1.x builds through Gamdl 4.1.3. Fresh one-click setups on Apple Silicon install Wrapper v2 1.0.1.
-
-          [完整改动 / Full changelog](https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced/compare/v2.4.19...v2.4.20)
-          NOTES
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$tag" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$tag" --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$tag" release-assets/* --draft "${tag_options[@]}" \
-              --title 'AppleMusic Downloader v2.4.20' --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
-          fi
-          if [ -z "$existing_tag" ]; then
-            [ "$(master_sha)" = "$GITHUB_SHA" ]
-          fi
-          gh release edit "$tag" --draft=false --latest --repo "$GITHUB_REPOSITORY"
-          [ "$(tag_sha)" = "$GITHUB_SHA" ]
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "AppleMusic Downloader ${{ github.ref_name }}"
+          generate_release_notes: true
+          body: |
+            Windows and macOS installers include FFmpeg and ffprobe from [eugeneware/ffmpeg-static b6.1.1](https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1). License and build information are included under `third_party/ffmpeg/`; see [FFmpeg Legal](https://ffmpeg.org/legal.html).
+          draft: true
+          prerelease: false
+          files: |
+            release-artifacts/**/*

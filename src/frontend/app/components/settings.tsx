@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
-import { DEFAULT_FORM, getWrapperStatus, isAlacCodec } from "../service";
+import { apiUrl, DEFAULT_FORM, getWrapperStatus, isAlacCodec } from "../service";
 import { useI18n } from "../i18n";
 import { readWrapperAuthError } from "../wrapper-auth";
 import type { FormState, DependencyCheckItem, DependencyCheckResponse, WrapperStatus, WrapperSetupStatus } from "../service";
@@ -15,7 +15,7 @@ function saveSettings(form: FormState & { theme?: unknown }) {
   const { urls, theme, ...rest } = form;
   void urls;
   void theme;
-  fetch("/api/settings", {
+  fetch(apiUrl("/api/settings"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(rest),
@@ -55,7 +55,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
 
   const refreshSetup = useCallback(async () => {
     try {
-      const response = await fetch("/api/wrapper/setup/status");
+      const response = await fetch(apiUrl("/api/wrapper/setup/status"));
       const status = (await response.json()) as WrapperSetupStatus;
       setSetupStatus(status);
       setSetupBusy(!["idle", "ready", "error"].includes(status.phase));
@@ -67,14 +67,14 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
   // ── auto-check deps & poll download progress ──────────
   useEffect(() => {
     // Initial check
-    fetch("/api/dependencies")
+    fetch(apiUrl("/api/dependencies"))
       .then((r) => r.json())
       .then((data: DependencyCheckResponse) => setDeps(data.dependencies))
       .catch(() => {});
 
     // Poll download progress while deps are being downloaded
     const poll = () => {
-      fetch("/api/dependencies/download-progress")
+      fetch(apiUrl("/api/dependencies/download-progress"))
         .then((r) => r.json())
         .then((data: { dependencies: Record<string, DepDownloadStatus> }) => {
           setDownloadProgress(data.dependencies);
@@ -87,7 +87,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
               clearInterval(pollingRef.current);
               pollingRef.current = null;
             }
-            fetch("/api/dependencies")
+            fetch(apiUrl("/api/dependencies"))
               .then((r) => r.json())
               .then((d: DependencyCheckResponse) => setDeps(d.dependencies))
               .catch(() => {});
@@ -118,7 +118,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
   }, [form, loaded]);
 
   useEffect(() => {
-    fetch("/api/settings")
+    fetch(apiUrl("/api/settings"))
       .then((r) => r.json())
       .then((data) => {
         if (data && Object.keys(data).length > 0) {
@@ -134,7 +134,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
     try {
       const params = new URLSearchParams();
       if (name === "ffmpeg" && path) params.set("ffmpeg_path", path);
-      const res = await fetch(`/api/dependencies?${params.toString()}`);
+      const res = await fetch(apiUrl(`/api/dependencies?${params.toString()}`));
       const data = (await res.json()) as DependencyCheckResponse;
       setDeps(data.dependencies);
     } catch {
@@ -180,7 +180,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
     setAuthBusy(true);
     setAuthError("");
     try {
-      const response = await fetch("/api/wrapper/login", {
+      const response = await fetch(apiUrl("/api/wrapper/login"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ wrapper_url: form.wrapper_url, apple_id: appleId, password }),
@@ -211,7 +211,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
     setAuthBusy(true);
     setAuthError("");
     try {
-      const response = await fetch("/api/wrapper/login/2fa", {
+      const response = await fetch(apiUrl("/api/wrapper/login/2fa"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ wrapper_url: form.wrapper_url, code: twoFactorCode }),
@@ -237,7 +237,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
     setAuthError("");
     try {
       const params = new URLSearchParams({ wrapper_url: form.wrapper_url });
-      const response = await fetch(`/api/wrapper/login?${params.toString()}`, { method: "DELETE" });
+      const response = await fetch(apiUrl(`/api/wrapper/login?${params.toString()}`), { method: "DELETE" });
       if (!response.ok) {
         setAuthError(await readWrapperAuthError(response, t("settings.wrapper_logout_failed"), authGuidance));
         return;
@@ -261,7 +261,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
     }
     setSetupBusy(true);
     try {
-      const response = await fetch("/api/wrapper/setup", {
+      const response = await fetch(apiUrl("/api/wrapper/setup"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ apkm_path: apkmPath, replace_existing: replaceExisting }),

@@ -2,6 +2,8 @@
 
 import { createContext, useContext, useCallback, useEffect, useSyncExternalStore, type ReactNode } from "react";
 
+import { apiUrl } from "./service";
+
 type Theme = "dark" | "light";
 
 interface ThemeContextValue {
@@ -51,7 +53,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (readStoredTheme()) return;
     const request = new AbortController();
-    fetch("/api/settings", { signal: request.signal })
+    fetch(apiUrl("/api/settings"), { signal: request.signal })
       .then((response) => response.ok ? response.json() : null)
       .then((settings) => {
         if (!request.signal.aborted && !readStoredTheme() && isTheme(settings?.theme)) {
@@ -64,7 +66,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   const setTheme = useCallback((value: Theme) => {
     applyTheme(value);
-    fetch("/api/settings", {
+    fetch(apiUrl("/api/settings"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ theme: value }),

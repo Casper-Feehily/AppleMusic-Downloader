@@ -2,6 +2,12 @@
 
 import { useState, useCallback, useEffect, useRef } from "react";
 
+const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "");
+
+export function apiUrl(path: string): string {
+  return `${API_BASE}${path}`;
+}
+
 // ── 类型定义 ───────────────────────────────────────────────────
 
 export interface FormState {
@@ -165,7 +171,8 @@ export function useBackendStatus() {
 
   const check = useCallback(async () => {
     try {
-      const res = await fetch("/api/health");
+      const res = await fetch(apiUrl("/api/health"));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as HealthResponse;
       setHealthy(true);
       setVersion(data.version);
@@ -218,7 +225,7 @@ export function useSubmitTask(onSuccess?: () => void) {
 
     let res: Response;
     try {
-      res = await fetch("/api/tasks", {
+      res = await fetch(apiUrl("/api/tasks"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -249,7 +256,7 @@ export function isAlacCodec(codec: string): boolean {
 
 export async function getWrapperStatus(wrapperUrl: string, signal?: AbortSignal): Promise<WrapperStatus> {
   const params = new URLSearchParams({ wrapper_url: wrapperUrl });
-  const response = await fetch(`/api/wrapper/status?${params.toString()}`, { signal, cache: "no-store" });
+  const response = await fetch(apiUrl(`/api/wrapper/status?${params.toString()}`), { signal, cache: "no-store" });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     const detail = typeof body?.detail === "string" ? `: ${body.detail}` : "";
@@ -276,7 +283,7 @@ export function useTasks(autoRefresh: boolean) {
       setStatus("unavailable");
     }, 8000);
     try {
-      const res = await fetch("/api/tasks", { signal: controller.signal, cache: "no-store" });
+      const res = await fetch(apiUrl("/api/tasks"), { signal: controller.signal, cache: "no-store" });
       if (!res.ok) throw new Error("Could not read tasks");
       const data = (await res.json()) as TaskListResponse;
       if (!Array.isArray(data.tasks)) throw new Error("Invalid task list");
@@ -312,7 +319,7 @@ export function useTasks(autoRefresh: boolean) {
 export function useCancelTask(onDone?: () => void) {
   return async (taskId: string) => {
     try {
-      await fetch(`/api/tasks/${taskId}`, { method: "DELETE" });
+      await fetch(apiUrl(`/api/tasks/${taskId}`), { method: "DELETE" });
       onDone?.();
     } catch {
       /* ignore */
@@ -329,7 +336,7 @@ export function useDependencyCheck() {
     try {
       const params = new URLSearchParams();
       if (ffmpegPath) params.set("ffmpeg_path", ffmpegPath);
-      const res = await fetch(`/api/dependencies?${params.toString()}`);
+      const res = await fetch(apiUrl(`/api/dependencies?${params.toString()}`));
       const data = (await res.json()) as DependencyCheckResponse;
       setDeps(data.dependencies);
     } catch {
@@ -422,7 +429,7 @@ export function useCheckUpdate() {
   const check = useCallback(async (force = false) => {
     setChecking(true);
     try {
-      const res = await fetch(`/api/system/check-update${force ? "?force=true" : ""}`);
+      const res = await fetch(apiUrl(`/api/system/check-update${force ? "?force=true" : ""}`));
       if (res.ok) {
         const data = (await res.json()) as UpdateInfo;
         setUpdateInfo(data);

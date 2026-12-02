@@ -9,6 +9,7 @@ import socket
 import sys
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -26,7 +27,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, Field, SecretStr, ValidationInfo, field_validator, model_validator
 
 from amdl.enums import (
     CoverFormat,
@@ -37,8 +38,9 @@ from amdl.enums import (
     UploadedVideoQuality,
 )
 from amdl import __version__
+from amdl.converter import _AUDIO_PRESETS, _VIDEO_PRESETS
 from amdl.output_layout import OutputLayout
-from amdl.task_manager import get_task_manager
+from amdl.task_manager import TaskStatus, get_task_manager
 from amdl.dependency_manager import (
     DATA_DIR,
     _SUBPROCESS_FLAGS,
@@ -242,11 +244,14 @@ class DownloadRequest(BaseModel):
     download_mode: DownloadMode = Field(default=DownloadMode.NATIVE)
     codec_song: SongCodec = Field(default=SongCodec.AAC_WEB)
     codec_music_video: MusicVideoCodec = Field(default=MusicVideoCodec.H264)
-    quality_post: UploadedVideoQuality = Field(default=UploadedVideoQuality.BEST)
+    quality_post: UploadedVideoQuality = Field(
+        default=UploadedVideoQuality.BEST,
+        validation_alias=AliasChoices("quality_post", "quality_uploaded_video"),
+    )
     synced_lyrics_format: SyncedLyricsFormat = Field(default=SyncedLyricsFormat.LRC)
     cover_format: CoverFormat = Field(default=CoverFormat.JPG)
     cover_size: int = Field(default=1200, ge=50, le=5000)
-    truncate: int | None = Field(default=None, ge=0)
+    truncate: int | None = None
     audio_format: str | None = Field(default=None)
     video_format: str | None = Field(default=None)
     template_folder_album: str = Field(default="{album_artist}/{album}")
@@ -273,10 +278,21 @@ class DownloadRequest(BaseModel):
     def _validate_wrapper_url(cls, v: str) -> str:
         return _local_wrapper_url(v)
 
-    @field_validator("cover_format", mode="before")
+    @field_validator(
+        "codec_song", "codec_music_video", "download_mode", "quality_post",
+        "synced_lyrics_format", "cover_format", mode="before",
+    )
     @classmethod
-    def _migrate_cover_format(cls, value):
-        return CoverFormat.JPG if value == "raw" else value
+    def _coerce_enum(cls, value, info: ValidationInfo):
+        if not isinstance(value, str):
+            return value
+        normalized = value.strip().lower().replace("_", "-")
+        if info.field_name == "cover_format" and normalized == "raw":
+            return CoverFormat.JPG
+        for member in cls.model_fields[info.field_name].annotation:
+            if normalized in (member.value.lower().replace("_", "-"), member.name.lower().replace("_", "-")):
+                return member
+        return value
 
     @field_validator("download_mode")
     @classmethod
@@ -294,11 +310,14 @@ class DownloadRequest(BaseModel):
         if not self.cookies_path or not self.cookies_path.strip():
             raise ValueError("cookies_path must not be empty in cookies mode")
         self.cookies_path = self.cookies_path.strip()
-        path = Path(self.cookies_path)
+        path = Path(self.cookies_path).expanduser()
+        if not path.is_absolute() and not path.exists():
+            path = DATA_DIR / path
         if not path.exists():
             raise ValueError(f"Cookies file not found: {self.cookies_path}")
         if not path.is_file():
             raise ValueError(f"Not a file: {self.cookies_path}")
+        self.cookies_path = str(path.resolve())
         return self
 
     @field_validator("log_level")
@@ -309,23 +328,33 @@ class DownloadRequest(BaseModel):
             raise ValueError(f"Invalid log level: {v}, options: {', '.join(sorted(allowed))}")
         return v.upper()
 
-    @field_validator("audio_format")
+    @field_validator("wvd_path", "exclude_tags")
     @classmethod
-    def _validate_audio_fmt(cls, v: str | None) -> str | None:
-        if v is None:
-            return v
-        if v.lower() not in {"mp3", "flac", "wav", "aac", "m4a", "ogg", "wma"}:
-            raise ValueError(f"Unsupported format: {v}")
-        return v.lower()
+    def _normalize_optional_text(cls, value: str | None) -> str | None:
+        return (value or "").strip() or None
 
-    @field_validator("video_format")
+    @field_validator("truncate")
     @classmethod
-    def _validate_video_fmt(cls, v: str | None) -> str | None:
-        if v is None:
-            return v
-        if v.lower() not in {"mp4", "mov", "mkv", "avi", "wmv", "flv", "webm"}:
-            raise ValueError(f"Unsupported format: {v}")
-        return v.lower()
+    def _normalize_truncate(cls, value: int | None) -> int | None:
+        return value if value is not None and value > 0 else None
+
+    @field_validator("audio_format", "video_format")
+    @classmethod
+    def _validate_conversion_format(cls, value: str | None, info: ValidationInfo) -> str | None:
+        normalized = (value or "").strip().lower()
+        presets = _AUDIO_PRESETS if info.field_name == "audio_format" else _VIDEO_PRESETS
+        if normalized and normalized not in presets:
+            raise ValueError(f"Unsupported format: {value}")
+        return normalized or None
+
+    @field_validator(
+        "template_folder_album", "template_folder_compilation", "template_file_single_disc",
+        "template_file_multi_disc", "template_folder_no_album", "template_file_no_album",
+        "template_file_playlist", "template_date",
+    )
+    @classmethod
+    def _normalize_template(cls, value: str, info: ValidationInfo) -> str:
+        return value if value.strip() else cls.model_fields[info.field_name].default
 
 
 class HealthResponse(BaseModel):
@@ -454,7 +483,7 @@ def _find_executable(name: str, custom_path: str | None = None) -> DependencyChe
                 timeout=5,
                 creationflags=_SUBPROCESS_FLAGS,
             )
-            version_line = (result.stdout or result.stderr).split("\n")[0]
+            version_line = (result.stdout or result.stderr).partition("\n")[0].strip() or None
         except Exception:
             version_line = None
         return DependencyCheckItem(
@@ -513,16 +542,25 @@ async def save_settings(payload: dict):
     }
     if secret_keys:
         raise HTTPException(status_code=422, detail="Credentials must not be stored in settings")
-    # 读取已有设置，做合并而非覆盖
     existing: dict = {}
     if SETTINGS_FILE.exists():
         try:
-            existing = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        except Exception:
+            saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                existing = saved
+        except (OSError, ValueError):
             pass
     existing.update(payload)
     _migrate_settings(existing)
-    SETTINGS_FILE.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    pending = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=SETTINGS_FILE.parent, delete=False)
+    pending_path = Path(pending.name)
+    try:
+        with pending:
+            json.dump(existing, pending, ensure_ascii=False, indent=2)
+        pending_path.replace(SETTINGS_FILE)
+    finally:
+        pending_path.unlink(missing_ok=True)
     return JSONResponse(content={"status": "ok"})
 
 
@@ -535,8 +573,8 @@ async def get_api_info():
         supported_codecs_music_video=[{"value": c.value, "label": c.name} for c in MusicVideoCodec],
         supported_cover_formats=[{"value": c.value, "label": c.name} for c in CoverFormat],
         supported_download_modes=[{"value": DownloadMode.NATIVE.value, "label": DownloadMode.NATIVE.name}],
-        supported_audio_conversion_formats=["mp3", "flac", "wav", "aac", "m4a", "ogg"],
-        supported_video_conversion_formats=["mp4", "mov", "mkv", "avi", "webm"],
+        supported_audio_conversion_formats=list(_AUDIO_PRESETS),
+        supported_video_conversion_formats=list(_VIDEO_PRESETS),
     )
 
 
@@ -592,7 +630,8 @@ async def check_update(force: bool = False):
             "release_url": _RELEASES_URL,
         }
 
-    _UPDATE_CACHE.update(time=now, data=result)
+    else:
+        _UPDATE_CACHE.update(time=now, data=result)
     return JSONResponse(content=result)
 
 
@@ -738,11 +777,14 @@ async def clean_temp():
     count = 0
     if TEMP_DIR.exists():
         for item in TEMP_DIR.iterdir():
-            if item.is_dir():
-                shutil.rmtree(item)
-            else:
-                item.unlink()
-            count += 1
+            try:
+                if item.is_dir() and not item.is_symlink():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+                count += 1
+            except OSError as exc:
+                logger.warning("Failed to clean a temporary item: %s", exc)
     return {"message": f"Cleaned {count} items from temp directory"}
 
 
@@ -780,12 +822,22 @@ async def get_task(task_id: str):
 
 
 @app.delete("/api/tasks/{task_id}", tags=["tasks"])
-async def cancel_task(task_id: str):
+async def cancel_task(task_id: str, delete: bool = False):
     tm = get_task_manager()
-    ok = await tm.cancel_task(task_id)
-    if not ok:
-        raise HTTPException(status_code=404, detail=f"Task not found or finished: {task_id}")
+    task = tm.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"Task not found: {task_id}")
+    if delete or task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+        await tm.delete_task(task_id)
+        return {"message": "Task removed", "task_id": task_id}
+    await tm.cancel_task(task_id)
     return {"message": "Task cancelled", "task_id": task_id}
+
+
+@app.delete("/api/tasks", tags=["tasks"])
+async def clear_finished_tasks():
+    count = await get_task_manager().clear_finished()
+    return {"message": f"Cleared {count} finished tasks", "cleared_count": count}
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -806,7 +858,11 @@ async def task_progress_ws(websocket: WebSocket, task_id: str):
     try:
         while True:
             data = await websocket.receive_text()
-            if data == '{"type":"ping"}':
+            try:
+                message = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(message, dict) and message.get("type") == "ping":
                 await websocket.send_json({"type": "pong"})
     except WebSocketDisconnect:
         pass
@@ -944,25 +1000,35 @@ def _release_instance_lock() -> None:
             _LOCK_SOCKET[0] = None
 
 
-def _find_free_port(start: int = 8000, max_attempts: int = 20) -> int:
-    """Find the first available port starting from *start*."""
-    for port in range(start, start + max_attempts):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            try:
-                s.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
-    return start  # give up, let uvicorn fail with the original port
+def _is_port_available(port: int, host: str = "127.0.0.1") -> bool:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as server_socket:
+        try:
+            server_socket.bind((host, port))
+        except OSError:
+            return False
+    return True
 
 
-def run_server(host: str = "127.0.0.1", port: int = 8000, log_level: str = "info"):
+def _find_free_port(start: int = 8000, max_attempts: int = 50, host: str = "127.0.0.1") -> int:
+    """Find the first available port on the requested bind address."""
+    for port in range(start, min(start + max_attempts, 65536)):
+        if _is_port_available(port, host):
+            return port
+    return start
+
+
+def run_server(host: str = "127.0.0.1", port: int | None = None, log_level: str = "info"):
     import uvicorn
 
-    original_port = port
-    port = _find_free_port(port)
-    if port != original_port:
-        logger.info("Port %d in use — using port %d instead", original_port, port)
+    if port is None:
+        configured_port = os.environ.get("PORT", "")
+        if re.fullmatch(r"[0-9]{1,5}", configured_port) and 1 <= int(configured_port) <= 65535:
+            port = int(configured_port)
+        else:
+            port = _find_free_port(host=host)
+            if port != 8000:
+                logger.info("Port 8000 in use — using port %d instead", port)
 
     logging.basicConfig(
         level=getattr(logging, log_level.upper(), logging.INFO),
@@ -971,7 +1037,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8000, log_level: str = "info
     uvicorn.run(app, host=host, port=int(port), log_level=log_level)
 
 
-def run_desktop():
+def run_desktop(host: str = "127.0.0.1", port: int | None = None):
     # Single-instance guard: only one desktop window allowed.
     # Acquires the lock BEFORE starting the server thread, so that
     # any concurrent call to run_desktop() (e.g. from a forked process
@@ -982,14 +1048,28 @@ def run_desktop():
 
     import webview
 
-    host = "127.0.0.1"
-    port = _find_free_port(8000)
+    if port is None:
+        port = _find_free_port(host=host)
+    if not _is_port_available(port, host):
+        logger.error("Desktop API port %d is unavailable on %s", port, host)
+        _release_instance_lock()
+        return
 
     server_thread = threading.Thread(target=run_server, args=(host, port), daemon=True)
     server_thread.start()
-    time.sleep(2)
 
-    url = f"http://{host}:{port}"
+    connect_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    url_host = f"[{connect_host}]" if ":" in connect_host else connect_host
+    url = f"http://{url_host}:{port}"
+    for _ in range(40):
+        try:
+            with socket.create_connection((connect_host, port), timeout=0.1):
+                break
+        except OSError:
+            if not server_thread.is_alive():
+                _release_instance_lock()
+                return
+            time.sleep(0.1)
     window_ref: list = []
     api = PywebviewApi(window_ref)
 

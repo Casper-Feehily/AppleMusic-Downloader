@@ -167,7 +167,9 @@ class TaskManager:
 
     async def submit(self, kwargs: dict) -> str:
         """Submit a download task and return the task_id."""
-        assert self._queue is not None, "TaskManager.start() must be called first"
+        if self._worker_task is None or self._worker_task.done():
+            self.start()
+        assert self._queue is not None
         task_id = str(uuid.uuid4())
         task = DownloadTask(task_id, kwargs)
         with self._lock:
@@ -223,6 +225,32 @@ class TaskManager:
         # inside to_thread(), allowing an update while they still write files.
         await self._broadcast_status(task)
         return True
+
+    async def delete_task(self, task_id: str) -> bool:
+        """Cancel a task if necessary, then remove it from history."""
+        task = self.get_task(task_id)
+        if task is None:
+            return False
+        await self.cancel_task(task_id)
+        with self._lock:
+            if self._tasks.pop(task_id, None) is None:
+                return False
+        sockets = list(task.websockets)
+        task.websockets.clear()
+        for websocket in sockets:
+            try:
+                await websocket.close()
+            except (RuntimeError, OSError):
+                pass
+        return True
+
+    async def clear_finished(self) -> int:
+        finished = (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
+        count = 0
+        for task in self.list_tasks():
+            if task.status in finished and await self.delete_task(task.id):
+                count += 1
+        return count
 
     # ── Background worker loop ───────────────────────────
 
@@ -310,21 +338,20 @@ class TaskManager:
         from amdl.dependency_manager import DATA_DIR as _data_dir
         kwargs: dict = task.kwargs.copy()
 
-        for key in ("cookies_path", "output_path", "temp_path"):
+        for key in ("cookies_path", "output_path", "temp_path", "wvd_path"):
             val = kwargs.get(key)
-            if isinstance(val, str) and val:
-                p = Path(val)
-                kwargs[key] = p if p.is_absolute() else _data_dir / val
+            if isinstance(val, (str, Path)) and val:
+                path = Path(val).expanduser()
+                if path.is_absolute():
+                    kwargs[key] = path
+                else:
+                    saved_path = _data_dir / path
+                    kwargs[key] = path.resolve() if key in ("cookies_path", "wvd_path") and path.is_file() else saved_path
 
         library_path = kwargs.get("existing_library_path")
         if isinstance(library_path, str):
             library_path = library_path.strip()
             library_path = _data_dir / Path(library_path).expanduser() if library_path else None
-
-        wvd = kwargs.get("wvd_path")
-        if isinstance(wvd, str) and wvd:
-            p = Path(wvd)
-            kwargs["wvd_path"] = p if p.is_absolute() else _data_dir / p
 
         try:
             err_count = await _download_urls_async(
