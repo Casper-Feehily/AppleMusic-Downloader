@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 import httpx
@@ -281,8 +281,8 @@ class ManagerTests(unittest.TestCase):
 
 
     def test_build_command_cannot_follow_remote_docker_overrides(self) -> None:
-        docker = Path("/docker")
-        socket_path = Path("/docker.sock")
+        docker = PurePosixPath("/docker")
+        socket_path = PurePosixPath("/docker.sock")
         remote = {"DOCKER_HOST": "ssh://remote", "DOCKER_CONTEXT": "remote",
                   "BUILDX_BUILDER": "remote", "BUILDKIT_HOST": "tcp://remote"}
         with (
