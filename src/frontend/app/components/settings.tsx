@@ -11,9 +11,10 @@ function loadSettings(): FormState {
   return DEFAULT_FORM;
 }
 
-function saveSettings(form: FormState) {
-  const { urls, ...rest } = form;
+function saveSettings(form: FormState & { theme?: unknown }) {
+  const { urls, theme, ...rest } = form;
   void urls;
+  void theme;
   fetch("/api/settings", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -327,7 +328,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
                       className="h-full rounded-full"
                       style={{
                         width: st.status === "winget" ? "50%" : `${st.progress}%`,
-                        background: st.status === "winget" ? "#6366f1" : "#ef4444",
+                        background: "var(--accent)",
                         transition: "width 0.6s var(--ease-spring)",
                       }}
                     />
@@ -345,7 +346,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
         {failedDownloads.length > 0 && activeDownloads.length === 0 && (
           <section className="mb-6 animate-fade-in-up">
             <div className="card px-4 py-3.5" style={{ borderColor: "rgba(239,68,68,0.2)" }}>
-              <div className="mb-1 text-[12.5px] font-semibold" style={{ color: "#ef4444" }}>
+              <div className="mb-1 text-[12.5px] font-semibold text-[var(--danger)]">
                 {t("settings.dep_failed_title")}
               </div>
               {failedDownloads.map(([name, st]) => (
@@ -375,14 +376,14 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
               {setupBusy && (
                 <div className="mt-3">
                   <div className="h-1.5 overflow-hidden rounded-full" style={{ background: "var(--card-border)" }}>
-                    <div className="h-full rounded-full bg-red-500 transition-all" style={{ width: `${setupStatus.progress}%` }} />
+                    <div className="h-full rounded-full bg-[var(--accent)] transition-all" style={{ width: `${setupStatus.progress}%` }} />
                   </div>
                   <p className="mt-1 text-[10px]" style={{ color: "var(--text-muted)" }}>{setupStatus.message}</p>
                 </div>
               )}
-              {setupStatus.error && <p className="mt-2 text-[10.5px]" style={{ color: "#ef4444" }}>{setupStatus.error}</p>}
+              {setupStatus.error && <p className="mt-2 text-[10.5px] text-[var(--danger)]">{setupStatus.error}</p>}
               {!setupStatus.docker.installed && (
-                <a className="mt-2 block text-[10.5px] text-red-500 underline" href="https://www.docker.com/products/docker-desktop/" target="_blank" rel="noreferrer">{t("settings.wrapper_setup_get_docker")}</a>
+                <a className="mt-2 block text-[10.5px] text-[var(--accent)] underline" href="https://www.docker.com/products/docker-desktop/" target="_blank" rel="noreferrer">{t("settings.wrapper_setup_get_docker")}</a>
               )}
               <button
                 className="btn-primary mt-3 w-full py-2 text-[11px]"
@@ -415,7 +416,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
                 <button className="btn-secondary shrink-0 px-2.5 text-[10.5px]" disabled={authBusy} onClick={() => void checkWrapper()}>{t("settings.check")}</button>
               </div>
               {wrapperStatus && (
-                <p className="mt-2 text-[10.5px]" style={{ color: wrapperStatus.playback_ready ? "#22c55e" : "var(--text-muted)" }}>
+                <p className="mt-2 text-[10.5px]" style={{ color: wrapperStatus.playback_ready ? "var(--success)" : "var(--text-muted)" }}>
                   {!wrapperStatus.compatible
                     ? t("settings.wrapper_incompatible")
                     : needsTwoFactor
@@ -443,7 +444,7 @@ export default function Settings({ onNavigate }: { onNavigate?: (id: string) => 
               {wrapperStatus?.authenticated && (
                 <button className="btn-secondary mt-3 px-2.5 py-1 text-[10.5px]" disabled={authBusy} onClick={() => void logoutWrapper()}>{t("settings.wrapper_logout")}</button>
               )}
-              {authError && <p className="mt-2 text-[10.5px]" style={{ color: "#ef4444" }}>{authError}</p>}
+              {authError && <p className="mt-2 text-[10.5px] text-[var(--danger)]">{authError}</p>}
               <p className="mt-2 text-[9.5px]" style={{ color: "var(--text-muted)" }}>{t("settings.credentials_notice")}</p>
             </div>
           ) : (
@@ -610,16 +611,17 @@ function ToggleRow(props: {
       <span className="text-[12.5px] font-medium" style={{ color: "var(--text-body)" }}>{props.label}</span>
       <button
         role="switch"
+        aria-label={props.label}
         aria-checked={props.checked}
         onClick={() => props.onChange(!props.checked)}
         className="relative h-[22px] w-[40px] shrink-0 rounded-full border-0 outline-none transition-colors duration-150 cursor-pointer"
         style={{
-          background: props.checked ? "#ef4444" : "var(--card-border)",
+          background: props.checked ? "var(--accent)" : "var(--card-border)",
         }}
       >
         <span
-          className="absolute top-[3px] h-[16px] w-[16px] rounded-full bg-white transition-all duration-150 shadow-sm"
-          style={{ left: props.checked ? "21px" : "3px" }}
+          className="absolute top-[3px] h-[16px] w-[16px] rounded-full transition-all duration-150 shadow-sm"
+          style={{ left: props.checked ? "21px" : "3px", background: props.checked ? "var(--switch-knob)" : "var(--text-dim)" }}
         />
       </button>
     </div>
@@ -639,7 +641,7 @@ function DepRow(props: {
     ? props.dep.found ? "✓" : "✗"
     : null;
   const statusColor = props.dep
-    ? props.dep.found ? "#22c55e" : "#ef4444"
+    ? props.dep.found ? "var(--success)" : "var(--danger)"
     : undefined;
   const showCheck = props.dep !== null;
 

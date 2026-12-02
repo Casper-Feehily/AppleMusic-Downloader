@@ -1,27 +1,17 @@
 "use client";
 
-import { useEffect, useRef, useState, useCallback } from "react";
-import { useTasks, useCancelTask, statusColor } from "../service";
+import { useState, useCallback } from "react";
+import { useTasks, useCancelTask } from "../service";
 import { useI18n } from "../i18n";
 import type { TaskInfo } from "../service";
+import TaskProgress from "./task-progress";
 
 export default function Queue() {
   const { t } = useI18n();
-  const { tasks, refresh } = useTasks();
-  const cancelTask = useCancelTask(refresh);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const { tasks, refresh } = useTasks(autoRefresh);
+  const cancelTask = useCancelTask(refresh);
   const [expanded, setExpanded] = useState<string | null>(null);
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  useEffect(() => {
-    refresh();
-    if (!autoRefresh) {
-      if (timerRef.current) clearInterval(timerRef.current);
-      return;
-    }
-    timerRef.current = setInterval(refresh, 3000);
-    return () => { if (timerRef.current) clearInterval(timerRef.current); };
-  }, [autoRefresh, refresh]);
 
   const toggle = useCallback((id: string) => {
     setExpanded((prev) => (prev === id ? null : id));
@@ -63,14 +53,16 @@ export default function Queue() {
             <span className="text-[10.5px]" style={{ color: "var(--text-dim)" }}>{t("queue.auto")}</span>
             <button
               onClick={() => setAutoRefresh(!autoRefresh)}
+              aria-label={t("queue.auto")}
+              aria-pressed={autoRefresh}
               className={[
                 "relative h-[18px] w-[32px] shrink-0 rounded-full transition-colors duration-150",
-                autoRefresh ? "bg-[#ef4444]" : "bg-[var(--card-border)]",
+                autoRefresh ? "bg-[var(--accent)]" : "bg-[var(--card-border)]",
               ].join(" ")}
             >
               <span
                 className={[
-                  "absolute top-[2px] h-[14px] w-[14px] rounded-full bg-white transition-all duration-150 shadow-sm",
+                  "absolute top-[2px] h-[14px] w-[14px] rounded-full bg-[var(--switch-knob)] transition-all duration-150 shadow-sm",
                   autoRefresh ? "left-[16px]" : "left-[2px]",
                 ].join(" ")}
               />
@@ -112,19 +104,6 @@ function TaskRow({
 }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
-  const progress = task.progress as Record<string, number>;
-  const { completed = 0, total = 0, percent } = progress;
-  const parsing = task.status === "running" ? task.parsing : null;
-  const isParsing = Boolean(parsing);
-  const parsed = parsing?.completed ?? 0;
-  const parseTotal = parsing?.total ?? 0;
-  const pct = task.status === "completed"
-    ? 1
-    : isParsing
-      ? (parseTotal > 0 ? Math.min(parsed / parseTotal, 1) : 0)
-      : total > 0
-      ? (percent ?? (completed / total * 100)) / 100
-      : 0;
   const isRunning = task.status === "running" || task.status === "pending";
 
   const handleCopyLogs = useCallback(async () => {
@@ -138,78 +117,23 @@ function TaskRow({
 
   return (
     <div className="card">
-      {/* ── Header row ── */}
-      <button
-        onClick={onToggle}
-        className="flex w-full items-center gap-3 px-4 py-3 text-left"
-      >
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center justify-between gap-2">
-            <p className="truncate text-[12px]" style={{ color: "var(--text-body)" }} title={task.urls.join(", ")}>
-              {task.urls[0] || task.id}
-              {task.urls.length > 1 && ` (+${task.urls.length - 1})`}
-            </p>
-            <span className={`shrink-0 rounded-full px-2 py-0.5 text-[9px] font-medium ${statusColor(task.status)}`}>
-              {isParsing ? t("queue.parsing") : t(`status.${task.status}`)}
-            </span>
-          </div>
-          {isParsing && (
-            <div className="mt-1.5 text-[10.5px]" style={{ color: "var(--text-dim)" }} aria-live="polite">
-              <p>
-                {parseTotal > 0
-                  ? t("queue.parse_progress", { completed: parsed, total: parseTotal, percent: Math.round(pct * 100) })
-                  : parsed > 0
-                    ? t("queue.parse_count", { completed: parsed })
-                    : t("queue.fetching_metadata")}
-              </p>
-              {parsing?.current_title && (
-                <p className="mt-0.5 truncate" title={parsing.current_title}>
-                  {t("queue.resolving", { title: parsing.current_title })}
-                </p>
-              )}
-            </div>
-          )}
-          {(pct > 0 || isParsing) && (
-            <div className="mt-1.5 h-[3px] w-full overflow-hidden rounded-full" style={{ background: "var(--card-border)" }}
-              role="progressbar" aria-label={isParsing ? t("queue.parsing") : t("queue.downloading")}
-              aria-valuemin={0} aria-valuemax={100}
-              aria-valuenow={isParsing && parseTotal === 0 ? undefined : Math.round(pct * 100)}>
-              <div
-                className={[
-                  "h-full transition-all duration-300",
-                  task.status === "completed" ? "bg-green-500" : isParsing ? "bg-amber-500" : "bg-blue-500",
-                  isParsing && parseTotal === 0 ? "animate-pulse" : "",
-                ].join(" ")}
-                style={{ width: isParsing && parseTotal === 0 ? "30%" : `${Math.round(pct * 100)}%` }}
-              />
-            </div>
-          )}
-        </div>
-
-        {isRunning ? (
+      <div className="flex items-center gap-3 pr-4">
+        <button
+          onClick={onToggle}
+          aria-expanded={expanded}
+          className="min-w-0 flex-1 px-4 py-3 text-left"
+        >
+          <TaskProgress task={task} />
+        </button>
+        {isRunning && (
           <button
-            onClick={(e) => { e.stopPropagation(); onCancel(); }}
-            className="shrink-0 rounded border border-red-500/30 bg-red-500/10 px-2 py-1 text-[10px] font-medium text-red-400 hover:bg-red-500/20"
+            onClick={onCancel}
+            className="task-cancel shrink-0 rounded px-2.5 py-1 text-[11px] font-medium"
           >
             {t("queue.cancel")}
           </button>
-        ) : (
-          <div className="shrink-0 w-[48px]" />
         )}
-
-        <svg
-          width="12" height="12" viewBox="0 0 24 24"
-          fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
-          className="shrink-0"
-          style={{
-            color: "rgba(255,255,255,0.25)",
-            transition: "transform 0.35s var(--ease-spring-bounce)",
-            transform: expanded ? "rotate(180deg)" : "rotate(0deg)",
-          }}
-        >
-          <polyline points="6 9 12 15 18 9" />
-        </svg>
-      </button>
+      </div>
 
       {/* ── Expanded: logs ── */}
       <div

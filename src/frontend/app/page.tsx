@@ -19,9 +19,9 @@ export default function Page() {
   }
 
   return (
-    <div className="flex h-screen overflow-hidden" style={{ background: "var(--background)", color: "var(--foreground)" }}>
+    <div className="app-shell">
       <Sidebar active={active} onNavigate={setActive} />
-      <main className="flex flex-1 flex-col overflow-hidden">
+      <main className="app-main">
         {active === "download" && <Download onNavigate={setActive} />}
         {active === "queue" && <Queue />}
         {active === "settings" && <Settings onNavigate={setActive} />}

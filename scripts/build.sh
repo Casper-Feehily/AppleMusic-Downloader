@@ -49,6 +49,7 @@ npm run build
 
 echo ">>> Frontend built:"
 ls -la out/
+test -s out/index.html
 
 # ── Step 2: Download bundled binaries ─────────────────────────
 FFMPEG_VERSION="b6.1.1"
@@ -218,6 +219,24 @@ echo ">>> Build complete! Output:"
 DIST_DIR="$ROOT_DIR/dist"
 mkdir -p "$DIST_DIR"
 
+verify_bundled_frontend() {
+  python - "$ROOT_DIR/src/frontend/out" "$1" <<'PY'
+from pathlib import Path
+import filecmp
+import sys
+
+exported, bundled = map(Path, sys.argv[1:])
+for source in exported.rglob('*'):
+    if not source.is_file():
+        continue
+    relative = source.relative_to(exported)
+    target = bundled / relative
+    if not target.is_file() or not filecmp.cmp(source, target, shallow=False):
+        raise SystemExit(f'Missing or different bundled frontend file: {relative}')
+print(f'Verified bundled frontend: {bundled}')
+PY
+}
+
 case "$PLATFORM" in
   macos)
     # onedir --windowed 产出 dist/AppleMusicDownloader.app
@@ -245,6 +264,7 @@ case "$PLATFORM" in
       # 统一 ad-hoc 重签整个 .app
       codesign --deep --force --sign - "$DST_BUNDLE" 2>/dev/null || true
     fi
+    verify_bundled_frontend "$DST_BUNDLE/Contents/Resources/frontend_out"
     # Create DMG for distribution
     if command -v hdiutil &>/dev/null && [[ -d "$DST_BUNDLE" ]]; then
       hdiutil create -volname "$APP_NAME" -srcfolder "$DST_BUNDLE" -ov -format UDZO "$DMG_PATH"
@@ -253,9 +273,9 @@ case "$PLATFORM" in
     ;;
   windows)
     APP_DIR="$ROOT_DIR/dist/$APP_NAME"
-    if [[ -d "$APP_DIR" ]]; then
-      mv "$APP_DIR" "$DIST_DIR/${APP_NAME}-windows-x64"
-    fi
+    WINDOWS_DIR="$DIST_DIR/${APP_NAME}-windows-x64"
+    verify_bundled_frontend "$APP_DIR/frontend_out"
+    mv "$APP_DIR" "$WINDOWS_DIR"
     ;;
   linux)
     BIN_PATH="$ROOT_DIR/dist/$APP_NAME"

@@ -3,6 +3,7 @@
 import { useState, useRef, type KeyboardEvent } from "react";
 
 interface TagInputProps {
+  id: string;
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
@@ -15,7 +16,7 @@ export function parseTags(value: string): string[] {
     .filter(Boolean);
 }
 
-export default function TagInput({ value, onChange, placeholder }: TagInputProps) {
+export default function TagInput({ id, value, onChange, placeholder }: TagInputProps) {
   const tags = parseTags(value);
   const [input, setInput] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -56,16 +57,15 @@ export default function TagInput({ value, onChange, placeholder }: TagInputProps
 
   return (
     <div
-      className="input mb-4 flex min-h-[80px] cursor-text flex-wrap items-start gap-1.5 py-2.5"
+      className="input download-links flex cursor-text flex-wrap content-start items-start gap-1.5"
       onClick={handleContainerClick}
     >
       {tags.map((tag, i) => (
         <span
           key={`${tag}-${i}`}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] transition-colors"
-          style={{ background: "var(--card-border)", color: "var(--text-body)" }}
+          className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-1 text-xs text-[var(--accent)]"
         >
-          <span className="max-w-[260px] truncate">{tag}</span>
+          <span className="truncate" title={tag}>{tag}</span>
           <button
             type="button"
             onClick={(e) => {
@@ -83,6 +83,7 @@ export default function TagInput({ value, onChange, placeholder }: TagInputProps
         </span>
       ))}
       <input
+        id={id}
         ref={inputRef}
         className="min-w-[120px] flex-1 bg-transparent py-0.5 text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
         style={{ color: "var(--foreground)" }}
@@ -91,6 +92,12 @@ export default function TagInput({ value, onChange, placeholder }: TagInputProps
         onChange={(e) => setInput(e.target.value)}
         onKeyDown={handleKeyDown}
         onBlur={handleBlur}
+        onPaste={(event) => {
+          const pasted = event.clipboardData.getData("text");
+          if (!pasted.includes("\n")) return;
+          event.preventDefault();
+          onChange([...new Set([...tags, ...parseTags(pasted)])].join("\n"));
+        }}
       />
     </div>
   );

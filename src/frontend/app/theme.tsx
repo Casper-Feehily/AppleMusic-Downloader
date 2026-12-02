@@ -1,19 +1,44 @@
 "use client";
 
-import { createContext, useContext, useState, useCallback, useEffect, type ReactNode } from "react";
+import { createContext, useContext, useCallback, useEffect, useSyncExternalStore, type ReactNode } from "react";
 
 type Theme = "dark" | "light";
 
 interface ThemeContextValue {
   theme: Theme;
-  setTheme: (t: Theme) => void;
-  toggle: () => void;
+  setTheme: (theme: Theme) => void;
+}
+
+const storageKey = "amdl_theme";
+const changeEvent = "amdl-theme-change";
+const defaultTheme = "dark";
+
+function isTheme(value: unknown): value is Theme {
+  return value === "dark" || value === "light";
+}
+
+function readStoredTheme() {
+  const value = localStorage.getItem(storageKey);
+  return isTheme(value) ? value : null;
+}
+
+function subscribe(listener: () => void) {
+  window.addEventListener(changeEvent, listener);
+  window.addEventListener("storage", listener);
+  return () => {
+    window.removeEventListener(changeEvent, listener);
+    window.removeEventListener("storage", listener);
+  };
+}
+
+function applyTheme(theme: Theme) {
+  localStorage.setItem(storageKey, theme);
+  window.dispatchEvent(new Event(changeEvent));
 }
 
 const ThemeContext = createContext<ThemeContextValue>({
-  theme: "dark",
+  theme: defaultTheme,
   setTheme: () => {},
-  toggle: () => {},
 });
 
 export function useTheme() {
@@ -21,48 +46,37 @@ export function useTheme() {
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [theme, setThemeState] = useState<Theme>(() => {
-    if (typeof window !== "undefined") {
-      return (localStorage.getItem("amdl_theme") as Theme) || "dark";
-    }
-    return "dark";
-  });
+  const theme = useSyncExternalStore<Theme>(subscribe, () => readStoredTheme() ?? defaultTheme, () => defaultTheme);
 
-  // 启动时从后端恢复 theme
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    fetch("/api/settings")
-      .then((r) => r.json())
-      .then((data) => {
-        if (data?.theme && data.theme !== theme) {
-          setThemeState(data.theme);
-          localStorage.setItem("amdl_theme", data.theme);
+    if (readStoredTheme()) return;
+    const request = new AbortController();
+    fetch("/api/settings", { signal: request.signal })
+      .then((response) => response.ok ? response.json() : null)
+      .then((settings) => {
+        if (!request.signal.aborted && !readStoredTheme() && isTheme(settings?.theme)) {
+          applyTheme(settings.theme);
         }
       })
       .catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => request.abort();
   }, []);
 
-  const setTheme = useCallback((t: Theme) => {
-    setThemeState(t);
-    localStorage.setItem("amdl_theme", t);
+  const setTheme = useCallback((value: Theme) => {
+    applyTheme(value);
     fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ theme: t }),
+      body: JSON.stringify({ theme: value }),
     }).catch(() => {});
   }, []);
 
-  const toggle = useCallback(() => {
-    setTheme(theme === "dark" ? "light" : "dark");
-  }, [theme, setTheme]);
-
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.dataset.theme = theme;
   }, [theme]);
 
   return (
-    <ThemeContext.Provider value={{ theme, setTheme, toggle }}>
+    <ThemeContext.Provider value={{ theme, setTheme }}>
       {children}
     </ThemeContext.Provider>
   );

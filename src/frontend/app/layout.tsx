@@ -14,7 +14,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "AppleMusic-Downloader",
+  title: "AMDL_Enhanced",
   description: "Download music from Apple Music",
 };
 

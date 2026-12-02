@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 
 // ── 类型定义 ───────────────────────────────────────────────────
 
@@ -144,11 +144,9 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 const STATUS_COLORS: Record<string, string> = {
-  completed: "bg-green-500/20 text-green-400",
-  running: "bg-blue-500/20 text-blue-400",
-  failed: "bg-red-500/20 text-red-400",
-  cancelled: "bg-gray-500/20 text-gray-400",
-  pending: "bg-yellow-500/20 text-yellow-400",
+  completed: "bg-[var(--success-soft)] text-[var(--success)]",
+  running: "bg-[var(--accent-soft)] text-[var(--accent)]",
+  failed: "bg-[var(--danger-soft)] text-[var(--danger)]",
 };
 
 export function statusLabel(s: string): string {
@@ -156,7 +154,7 @@ export function statusLabel(s: string): string {
 }
 
 export function statusColor(s: string): string {
-  return STATUS_COLORS[s] || "bg-gray-500/20 text-gray-400";
+  return STATUS_COLORS[s] || "bg-[var(--log-bg)] text-[var(--text-dim)]";
 }
 
 // ── 健康检查 ──────────────────────────────────────────────────
@@ -262,20 +260,51 @@ export async function getWrapperStatus(wrapperUrl: string, signal?: AbortSignal)
 
 // ── 任务列表 ──────────────────────────────────────────────────
 
-export function useTasks() {
+export function useTasks(autoRefresh: boolean) {
   const [tasks, setTasks] = useState<TaskInfo[]>([]);
+  const [status, setStatus] = useState<"loading" | "ready" | "unavailable">("loading");
+  const request = useRef<AbortController | null>(null);
 
   const refresh = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const timeout = window.setTimeout(() => {
+      if (request.current !== controller) return;
+      controller.abort();
+      request.current = null;
+      setStatus("unavailable");
+    }, 8000);
     try {
-      const res = await fetch("/api/tasks");
+      const res = await fetch("/api/tasks", { signal: controller.signal, cache: "no-store" });
+      if (!res.ok) throw new Error("Could not read tasks");
       const data = (await res.json()) as TaskListResponse;
+      if (!Array.isArray(data.tasks)) throw new Error("Invalid task list");
+      if (controller.signal.aborted) return;
       setTasks(data.tasks);
+      setStatus("ready");
     } catch {
-      /* backend not ready */
+      if (!controller.signal.aborted) setStatus("unavailable");
+    } finally {
+      window.clearTimeout(timeout);
+      if (request.current === controller) request.current = null;
     }
   }, []);
 
-  return { tasks, refresh };
+  useEffect(() => {
+    const initial = window.setTimeout(refresh, 0);
+    const timer = autoRefresh ? window.setInterval(() => {
+      if (!request.current) void refresh();
+    }, 3000) : undefined;
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
+      request.current?.abort();
+      request.current = null;
+    };
+  }, [autoRefresh, refresh]);
+
+  return { tasks, refresh, status };
 }
 
 // ── 取消任务 ──────────────────────────────────────────────────
