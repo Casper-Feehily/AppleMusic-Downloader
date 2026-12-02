@@ -4,11 +4,11 @@ on:
     branches: [master]
 jobs:
   publish:
-    if: github.event.before == '55c5f08c5db3aaee817f55fc0b25ea0fd98e400e'
+    if: github.event.before == '4a226b374ccc22519618ddfc6e2ad1de530ac31c'
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write
+      actions: read
     steps:
       - name: Verify and extract the installer archives
         env:
@@ -36,26 +36,33 @@ jobs:
             applemusic_dl-2.4.20-py3-none-any.whl \
             applemusic_dl-2.4.20.tar.gz > SHA256SUMS.txt
 
-      - name: Stop the duplicate release run and publish
+      - name: Publish the verified installer set
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          duplicate_run=46870156531
-          run_status() {
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$duplicate_run" --jq .status
+          tag=v2.4.20
+          tag_ref="repos/$GITHUB_REPOSITORY/git/ref/tags/$tag"
+          master_sha() {
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha
           }
-          if [ "$(run_status)" != completed ]; then
-            gh run cancel "$duplicate_run" --repo "$GITHUB_REPOSITORY" || [ "$(run_status)" = completed ]
-          fi
-          for _ in {1..30}; do
-            [ "$(run_status)" = completed ] && break
-            sleep 2
-          done
-          [ "$(run_status)" = completed ]
-
-          if gh release view v2.4.20 --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' | grep -qx false; then
+          tag_sha() {
+            gh api "$tag_ref" --jq .object.sha
+          }
+          [ "$(master_sha)" = "$GITHUB_SHA" ]
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx false; then
             exit 0
+          fi
+          existing_tag=$(tag_sha 2>/dev/null || true)
+          if [ -z "$existing_tag" ]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null || true
+            existing_tag=$(tag_sha 2>/dev/null || true)
+          fi
+          tag_options=()
+          if [ -n "$existing_tag" ]; then
+            [ "$existing_tag" = "$GITHUB_SHA" ]
+            tag_options+=(--verify-tag)
           fi
           cat > release-notes.md <<'NOTES'
           ## Wrapper v2 1.0.1 兼容性修复
@@ -72,11 +79,15 @@ jobs:
 
           [完整改动 / Full changelog](https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced/compare/v2.4.19...v2.4.20)
           NOTES
-          if gh release view v2.4.20 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload v2.4.20 release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit v2.4.20 --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
           else
-            gh release create v2.4.20 release-assets/* --draft --target 'f8503738338a3e1d6aab53cf1a2856bc4a47d920' \
+            gh release create "$tag" release-assets/* --draft "${tag_options[@]}" \
               --title 'AppleMusic Downloader v2.4.20' --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
           fi
-          gh release edit v2.4.20 --draft=false --latest --repo "$GITHUB_REPOSITORY"
+          if [ -z "$existing_tag" ]; then
+            [ "$(master_sha)" = "$GITHUB_SHA" ]
+          fi
+          gh release edit "$tag" --draft=false --latest --repo "$GITHUB_REPOSITORY"
+          [ "$(tag_sha)" = "$GITHUB_SHA" ]
