@@ -4,7 +4,7 @@ on:
     branches: [master]
 jobs:
   publish:
-    if: github.event.before == '4a226b374ccc22519618ddfc6e2ad1de530ac31c'
+    if: github.event.before == 'bff248cdd6586422eca3c8927cc40b2b5546799a'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -49,19 +49,29 @@ jobs:
           tag_sha() {
             gh api "$tag_ref" --jq .object.sha
           }
-          [ "$(master_sha)" = "$GITHUB_SHA" ]
+          if [ "$(master_sha)" != "$GITHUB_SHA" ]; then
+            echo 'The default branch changed; stopped before creating the release.' >&2
+            exit 1
+          fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx false; then
             exit 0
           fi
-          existing_tag=$(tag_sha 2>/dev/null || true)
+          if ! existing_tag=$(tag_sha 2>/dev/null); then
+            existing_tag=''
+          fi
           if [ -z "$existing_tag" ]; then
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
               -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null || true
-            existing_tag=$(tag_sha 2>/dev/null || true)
+            if ! existing_tag=$(tag_sha 2>/dev/null); then
+              existing_tag=''
+            fi
           fi
           tag_options=()
           if [ -n "$existing_tag" ]; then
-            [ "$existing_tag" = "$GITHUB_SHA" ]
+            if [ "$existing_tag" != "$GITHUB_SHA" ]; then
+              echo 'The release tag points to a different commit.' >&2
+              exit 1
+            fi
             tag_options+=(--verify-tag)
           fi
           cat > release-notes.md <<'NOTES'
