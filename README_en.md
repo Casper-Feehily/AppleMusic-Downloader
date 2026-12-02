@@ -59,7 +59,7 @@ The upstream author also maintains [amll-PiP-player](https://github.com/wenfeng1
 ### Method 1: pip install (recommended)
 
 ```bash
-pip install --upgrade "https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced/releases/download/v2.4.19/applemusic_dl-2.4.19-py3-none-any.whl"
+pip install --upgrade "https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced/releases/download/v2.4.20/applemusic_dl-2.4.20-py3-none-any.whl"
 ```
 
 This fork publishes CLI packages with GitHub Releases; the same-named package on PyPI belongs to the upstream project.
@@ -73,7 +73,7 @@ amdl --help
 For desktop GUI mode, install with desktop dependencies:
 
 ```bash
-pip install --upgrade "applemusic-dl[desktop] @ https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced/releases/download/v2.4.19/applemusic_dl-2.4.19-py3-none-any.whl"
+pip install --upgrade "applemusic-dl[desktop] @ https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced/releases/download/v2.4.20/applemusic_dl-2.4.20-py3-none-any.whl"
 ```
 
 ### Method 2: Desktop installers
@@ -110,16 +110,16 @@ You need an active Apple Music subscription, Docker, FFmpeg, and a local wrapper
 
 wrapper-v2 upstream currently validates **Apple Music for Android 3.6.0-beta, build 1109**. Obtain this `.apk` or `.apkm` legally yourself; neither this project nor wrapper-v2 provides, links to, or distributes APKs or Apple native libraries.
 
-The APK architecture must match the wrapper build target: use `x86_64` for Intel / AMD 64-bit computers, and `arm64-v8a` for Apple Silicon, Linux ARM, or Windows on ARM. Follow the [wrapper-v2 setup guide](https://github.com/glomatico/wrapper-v2/tree/1.0.0#getting-started).
+The APK architecture must match the wrapper build target: use `x86_64` for Intel / AMD 64-bit computers, and `arm64-v8a` for Apple Silicon, Linux ARM, or Windows on ARM. Follow the [wrapper-v2 setup guide](https://github.com/glomatico/wrapper-v2/tree/1.0.1).
 
 ### Deploy a Local wrapper-v2
 
-This source version uses **Wrapper v2 1.0.0** at `http://127.0.0.1:8080` by default. On Apple Silicon macOS, start Docker Desktop and select the compatible APK or APKM in **Settings → Local Wrapper Setup**.
+This source version supports compatible **stable Wrapper v2 1.x releases** at `http://127.0.0.1:8080` by default. On Apple Silicon macOS, **Settings → Local Wrapper Setup** reuses compatible installations and installs **1.0.1** on a fresh setup. To install it, start Docker Desktop and select a compatible APK or APKM.
 
 On Windows, enable Docker Desktop WSL Integration and run these commands from Bash in WSL2. On macOS and Linux, run them in your terminal.
 
 ```bash
-git clone --branch 1.0.0 --depth 1 https://github.com/glomatico/wrapper-v2.git
+git clone --branch 1.0.1 --depth 1 https://github.com/glomatico/wrapper-v2.git
 cd wrapper-v2
 bash tools/build-docker.sh /path/to/apple-music.apkm
 docker compose up -d
@@ -128,7 +128,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8080/info
 
 The build script defaults to your host architecture. Append `--arch arm64-v8a` to build explicitly for ARM64. WSL2 can access your Windows APK or APKM via `/mnt/c/Users/...`.
 
-For an existing manual installation, preserve its session directory and device identity. Follow upstream's migration steps to reuse `WRAPPER_DATA_DIR` and `WRAPPER_DEVICE_INFO`. If you cannot connect, run `docker compose ps` and `docker compose logs --tail=100 wrapper` to check the container and its port. [Wrapper v2 1.0.0 deployment guide](https://github.com/glomatico/wrapper-v2/tree/1.0.0#getting-started)
+For an existing manual installation, preserve its session directory and device identity. Follow upstream's migration steps to reuse `WRAPPER_DATA_DIR` and `WRAPPER_DEVICE_INFO`. If you cannot connect, run `docker compose ps` and `docker compose logs --tail=100 wrapper` to check the container and its port. [Wrapper v2 1.0.1 deployment guide](https://github.com/glomatico/wrapper-v2/tree/1.0.1)
 
 ### Sign In and Download
 

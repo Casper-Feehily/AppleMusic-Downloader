@@ -58,7 +58,7 @@ AppleMusic Downloader 是一个 Apple Music 下载工具，支持歌曲、音乐
 ### 方式一：pip 安装（推荐）
 
 ```bash
-pip install --upgrade "https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced/releases/download/v2.4.19/applemusic_dl-2.4.19-py3-none-any.whl"
+pip install --upgrade "https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced/releases/download/v2.4.20/applemusic_dl-2.4.20-py3-none-any.whl"
 ```
 
 本增强版的 CLI 安装包随 GitHub Release 发布；PyPI 上的同名包属于原项目。
@@ -72,7 +72,7 @@ amdl --help
 如果需要桌面 GUI 模式，请安装带桌面依赖的版本：
 
 ```bash
-pip install --upgrade "applemusic-dl[desktop] @ https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced/releases/download/v2.4.19/applemusic_dl-2.4.19-py3-none-any.whl"
+pip install --upgrade "applemusic-dl[desktop] @ https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced/releases/download/v2.4.20/applemusic_dl-2.4.20-py3-none-any.whl"
 ```
 
 ### 方式二：桌面安装包
@@ -109,16 +109,16 @@ ALAC 不是“转换成 FLAC”得到的格式，而是 Apple Music 直接提供
 
 wrapper-v2 上游当前验证的版本是 **Apple Music for Android 3.6.0-beta，build 1109**。请自行合法取得该版本的 `.apk` 或 `.apkm`；本项目和 wrapper-v2 都不提供、链接或分发 APK 与 Apple 原生库。
 
-APK 内的架构必须和 wrapper 的构建目标一致，不能混用：Intel / AMD 64 位电脑用 `x86_64`，Apple Silicon、Linux ARM 或 Windows on ARM 用 `arm64-v8a`。请以 [wrapper-v2 的安装说明](https://github.com/glomatico/wrapper-v2/tree/1.0.0#getting-started) 为准。
+APK 内的架构必须和 wrapper 的构建目标一致，不能混用：Intel / AMD 64 位电脑用 `x86_64`，Apple Silicon、Linux ARM 或 Windows on ARM 用 `arm64-v8a`。请以 [wrapper-v2 的安装说明](https://github.com/glomatico/wrapper-v2/tree/1.0.1) 为准。
 
 ### 部署本机 wrapper-v2
 
-源码版使用 **Wrapper v2 1.0.0**，默认地址为 `http://127.0.0.1:8080`。Apple Silicon macOS 桌面端可在“设置 → 本机 Wrapper 配置”中一键部署。先启动 Docker Desktop，再选择符合要求的 APK 或 APKM。
+源码版支持兼容的 **Wrapper v2 1.x 正式版**，默认地址为 `http://127.0.0.1:8080`。Apple Silicon macOS 桌面端可在“设置 → 本机 Wrapper 配置”中部署 **1.0.1**，已有兼容实例可继续使用。首次部署前先启动 Docker Desktop，再选择符合要求的 APK 或 APKM。
 
 Windows 可在开启 Docker Desktop WSL Integration 后，从 WSL2 的 Bash 运行下列命令。macOS 和 Linux 可直接在终端运行。
 
 ```bash
-git clone --branch 1.0.0 --depth 1 https://github.com/glomatico/wrapper-v2.git
+git clone --branch 1.0.1 --depth 1 https://github.com/glomatico/wrapper-v2.git
 cd wrapper-v2
 bash tools/build-docker.sh /绝对路径/apple-music.apkm
 docker compose up -d
@@ -127,7 +127,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8080/info
 
 构建脚本默认选用主机架构。需要显式构建 ARM64 镜像时，在构建命令末尾加 `--arch arm64-v8a`。WSL2 可通过 `/mnt/c/Users/...` 引用 Windows 中的 APK/APKM。
 
-旧版 Wrapper 的会话目录和设备标识应保留。手动升级已有部署时，按上游说明复用原来的 `WRAPPER_DATA_DIR` 和 `WRAPPER_DEVICE_INFO`。如遇连接问题，用 `docker compose ps` 和 `docker compose logs --tail=100 wrapper` 核对容器及端口。 [Wrapper v2 1.0.0 部署说明](https://github.com/glomatico/wrapper-v2/tree/1.0.0#getting-started)
+手动升级已有部署时，按上游说明复用原来的 `WRAPPER_DATA_DIR` 和 `WRAPPER_DEVICE_INFO`，以保留会话和设备标识。如遇连接问题，用 `docker compose ps` 和 `docker compose logs --tail=100 wrapper` 核对容器及端口。 [Wrapper v2 1.0.1 部署说明](https://github.com/glomatico/wrapper-v2/tree/1.0.1)
 
 ### 在本项目中登录并下载
 

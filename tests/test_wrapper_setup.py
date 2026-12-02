@@ -28,6 +28,20 @@ from amdl.wrapper_setup import (
 )
 
 
+def _wrapper_info(version: str) -> dict:
+    return {
+        "version": version,
+        "protocol_version": 1,
+        "context_format": "temari",
+        "profile": "apple-music-1109-arm64-v8a",
+        "architecture": "arm64-v8a",
+        "linux_architecture": "aarch64",
+        "context_supported": True,
+        "decryption": "client_side",
+        "features": ["session", "two_factor", "credentials", "playback", "context"],
+    }
+
+
 def _write_apkm(path: Path, libs: dict[str, bytes], *, version: str = APPLE_VERSION, arches=None, metadata=True) -> None:
     apk_data = io.BytesIO()
     with zipfile.ZipFile(apk_data, "w") as apk:
@@ -213,25 +227,22 @@ class ManagerTests(unittest.TestCase):
 
 
     def test_probe_checks_version_and_native_session_without_retaining_session_details(self) -> None:
-        info = {
-            "version": "1.0.0", "protocol_version": 1, "context_format": "temari",
-            "context_supported": True,
-        }
-        for session, ready in (
-            (httpx.Response(200, json={"state": "logged_out", "operations": 0}), True),
-            (httpx.Response(200, json={"state": "authenticated", "storefront": "private"}), True),
-            (httpx.Response(503, json={"error": "worker_unavailable"}), False),
-            (httpx.Response(200, json={"state": "unexpected"}), False),
+        for version, session, ready in (
+            ("1.0.0", httpx.Response(200, json={"state": "logged_out", "operations": 0}), True),
+            ("1.0.1", httpx.Response(200, json={"state": "authenticated", "storefront": "private"}), True),
+            ("1.0.1", httpx.Response(503, json={"error": "worker_unavailable"}), False),
+            ("1.0.1", httpx.Response(200, json={"state": "unexpected"}), False),
         ):
-            with self.subTest(ready=ready, session=session), patch("amdl.wrapper_setup.httpx.Client") as client:
+            with self.subTest(version=version, session=session), patch("amdl.wrapper_setup.httpx.Client") as client:
                 get = client.return_value.__enter__.return_value.get
                 get.side_effect = [
-                    httpx.Response(200, json=info, request=httpx.Request("GET", "http://127.0.0.1:8080/info")),
+                    httpx.Response(200, json=_wrapper_info(version),
+                                   request=httpx.Request("GET", "http://127.0.0.1:8080/info")),
                     session,
                 ]
                 session.request = httpx.Request("GET", "http://127.0.0.1:8080/session")
                 self.assertEqual(WrapperSetupManager._probe(), {
-                    "version": "1.0.0", "compatible": True, "playback_ready": ready,
+                    "version": version, "compatible": True, "playback_ready": ready,
                 })
                 self.assertEqual([call.args[0] for call in get.call_args_list],
                                  ["http://127.0.0.1:8080/info", "http://127.0.0.1:8080/session"])
@@ -241,12 +252,11 @@ class ManagerTests(unittest.TestCase):
         with patch("amdl.wrapper_setup.httpx.Client") as client:
             get = client.return_value.__enter__.return_value.get
             get.return_value = httpx.Response(
-                200, json={"version": "1.1.0", "protocol_version": 1, "context_format": "temari",
-                           "context_supported": True},
+                200, json=_wrapper_info("0.0.2"),
                 request=httpx.Request("GET", "http://127.0.0.1:8080/info"),
             )
             self.assertEqual(WrapperSetupManager._probe(), {
-                "version": "1.1.0", "compatible": False, "playback_ready": False,
+                "version": "0.0.2", "compatible": False, "playback_ready": False,
             })
             self.assertEqual(get.call_count, 1)
 
@@ -262,7 +272,7 @@ class ManagerTests(unittest.TestCase):
             def run_docker(docker, args, timeout):
                 self.assertEqual(args[0], "build")
                 self.assertIn("linux/arm64", args)
-                self.assertIn("amdl-wrapper-v2:1.0.0", args)
+                self.assertIn("amdl-wrapper-v2:1.0.1", args)
                 self.assertEqual(args[-1], str(source))
                 context = Path(args[args.index("--build-context") + 1].split("apple_apk=", 1)[1])
                 self.assertEqual(list(context.iterdir()), [context / "AppleMusic.package"])
@@ -314,7 +324,7 @@ class ManagerTests(unittest.TestCase):
 
         def probe():
             if not fail_readiness and ["start", "new-id"] in commands:
-                return {"version": "1.0.0", "compatible": True, "playback_ready": True}
+                return {"version": "1.0.1", "compatible": True, "playback_ready": True}
             return None
 
         updated = [{**old, "id": "replacement-id"}] if replaced_during_build else containers
@@ -341,7 +351,7 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(state["phase"], "error")
         self.assertEqual(commands, [])
 
-    def test_replacement_preserves_old_container_and_uses_versioned_session_volume(self) -> None:
+    def test_replacement_preserves_old_container_and_reuses_session_volume(self) -> None:
         state, commands = self._run_install()
         self.assertEqual(state["phase"], "ready")
         self.assertEqual([args[0] for args in commands], ["stop", "rename", "create", "start"])
@@ -356,7 +366,7 @@ class ManagerTests(unittest.TestCase):
         self.assertIn("1000:1000", create)
         self.assertIn("amdl-wrapper-v2-1.0.0-data:/srv/wrapper/rootfs/data/data/com.apple.android.music/files",
                       create)
-        self.assertEqual(create[-1], "amdl-wrapper-v2:1.0.0")
+        self.assertEqual(create[-1], "amdl-wrapper-v2:1.0.1")
 
     def test_failed_startup_rolls_back_without_removing_sessions(self) -> None:
         state, commands = self._run_install(fail_readiness=True)

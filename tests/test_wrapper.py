@@ -24,7 +24,7 @@ from amdl.task_manager import DownloadTask, TaskManager
 
 class WrapperRequestTests(unittest.IsolatedAsyncioTestCase):
     INFO = {
-        "version": "1.0.0",
+        "version": "1.0.1",
         "protocol_version": 1,
         "context_format": "temari",
         "profile": "apple-music-1109-arm64-v8a",
@@ -56,7 +56,7 @@ class WrapperRequestTests(unittest.IsolatedAsyncioTestCase):
         ):
             status = await server.wrapper_status("http://127.0.0.1")
         self.assertEqual(status, {
-            "reachable": True, "version": "1.0.0", "compatible": True,
+            "reachable": True, "version": "1.0.1", "compatible": True,
             "authenticated": True, "auth_state": "authenticated", "playback_ready": True,
         })
         self.assertEqual(

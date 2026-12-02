@@ -25,13 +25,14 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 import httpx
+from gamdl.api import GamdlApiResponseError, WrapperApi
 
 from amdl.dependency_manager import _SUBPROCESS_FLAGS
 
 logger = logging.getLogger("amdl.wrapper_setup")
 
-WRAPPER_COMMIT = "9a6f29f493b1bac5325105ab6edf5dbd8caaae8c"
-WRAPPER_VERSION = "1.0.0"
+WRAPPER_COMMIT = "c87379dc611e48d92d7dbd55d70ec337b0b12dab"
+WRAPPER_VERSION = "1.0.1"
 SOURCE_URL = f"https://codeload.github.com/glomatico/wrapper-v2/tar.gz/{WRAPPER_COMMIT}"
 WRAPPER_DIR = Path.home() / "Library" / "Application Support" / "AppleMusicDownloader" / "wrapper"
 SOURCE_DIR = WRAPPER_DIR / WRAPPER_VERSION
@@ -41,7 +42,8 @@ CONTAINER_NAME = "amdl-wrapper-v2"
 LEGACY_CONTAINER_NAME = "wrapper-v2"
 HTTP_PORT = 8080
 HTTP_URL = f"http://127.0.0.1:{HTTP_PORT}"
-DATA_VOLUME = f"amdl-wrapper-v2-{WRAPPER_VERSION}-data"
+# Retain the volume created by 1.0.0 for the compatible 1.x builds.
+DATA_VOLUME = "amdl-wrapper-v2-1.0.0-data"
 ROOTFS = "/srv/wrapper/rootfs"
 APPLE_PACKAGE = "com.apple.android.music"
 APPLE_VERSION = "3.6.0-beta"
@@ -293,27 +295,26 @@ class WrapperSetupManager:
                 info = response.json()
             except (httpx.HTTPError, ValueError):
                 return None
-            if not isinstance(info, dict) or not isinstance(info.get("version"), str):
+            version = info.get("version") if isinstance(info, dict) else None
+            if not isinstance(version, str):
                 return None
 
-            compatible = (
-                info["version"] == WRAPPER_VERSION
-                and info.get("protocol_version") == 1
-                and info.get("context_format") == "temari"
-                and info.get("context_supported") is True
-            )
+            try:
+                WrapperApi.validate_info(info)
+            except GamdlApiResponseError:
+                return {"version": version, "compatible": False, "playback_ready": False}
+
             ready = False
-            if compatible:
-                try:
-                    response = client.get(f"{HTTP_URL}/session")
-                    response.raise_for_status()
-                    session = response.json()
-                    ready = isinstance(session, dict) and session.get("state") in (
-                        "logged_out", "authenticated", "expired",
-                    )
-                except (httpx.HTTPError, ValueError):
-                    pass
-            return {"version": info["version"], "compatible": compatible, "playback_ready": ready}
+            try:
+                response = client.get(f"{HTTP_URL}/session")
+                response.raise_for_status()
+                session = response.json()
+                ready = isinstance(session, dict) and session.get("state") in (
+                    "logged_out", "authenticated", "expired",
+                )
+            except (httpx.HTTPError, ValueError):
+                pass
+            return {"version": version, "compatible": True, "playback_ready": ready}
 
     def _containers(self, docker: Path) -> list[dict]:
         result = self._run_docker(docker, [
@@ -482,7 +483,10 @@ class WrapperSetupManager:
 
             for _ in range(30):
                 probe = self._probe()
-                if probe and probe["compatible"] and probe["playback_ready"]:
+                if (
+                    probe and probe["version"] == WRAPPER_VERSION
+                    and probe["compatible"] and probe["playback_ready"]
+                ):
                     return probe
                 time.sleep(2)
             raise SetupError("Wrapper started, but its Apple Music session worker is not ready")

@@ -137,7 +137,7 @@ Submit a download task.
 }
 ```
 
-**Required fields:** `urls`. `cookies_path` is required only when `use_wrapper=false` (the API-compatible default). ALAC requires `use_wrapper=true`. The Wrapper HTTP address must use local loopback. Wrapper v2 1.0.0 is required.
+**Required fields:** `urls`. `cookies_path` is required only when `use_wrapper=false` (the API-compatible default). ALAC requires `use_wrapper=true`. The Wrapper HTTP address must use local loopback. Use a compatible stable Wrapper v2 1.x build.
 
 **Optional fields with defaults shown above.** Omit or pass `null` for defaults.
 
